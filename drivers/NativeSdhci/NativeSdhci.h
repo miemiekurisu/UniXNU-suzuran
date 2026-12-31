@@ -66,6 +66,7 @@ private:
     void findWritableWindow();
     bool readBlocksPio(uint64_t lba, uint32_t count, void *bytes);
     void setupDma();
+    void measureReadSpeed();
     bool readBlocksDma(uint64_t lba, uint32_t count);
     void startConsoleLog();
     bool writeLogBlocks(uint64_t lba, uint32_t count, const uint8_t *bytes);
@@ -82,6 +83,8 @@ public:
 
 private:
     static void consoleLogThread(void *self, wait_result_t);
+    // One line every kTimelinePeriodMs for the first kTimelineSamples periods of a boot.
+    static void bootTimelineThread(void *self, wait_result_t);
     bool probeCard();
     void logFailure();
     static sdhci::u8 ioRead8(void *context, sdhci::u32 offset);
@@ -130,7 +133,7 @@ private:
     bool     logging = false;
     bool     logPanicking = false;
     uint8_t *logBuffer = nullptr;   // kMaxTransferBlocks * 512 bytes
-    // Boot record: eight blocks that end where the console-log header begins.
+    // Boot record: kBootRecordBlocks that end where the console-log header begins.
     uint64_t    bootRecordLba = 0;
     uint32_t    bootRecordSeq = 0;
     bool        bootRecordOpen = false;

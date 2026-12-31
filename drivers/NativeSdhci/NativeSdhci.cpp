@@ -35,6 +35,11 @@
 
 using namespace sdhci;
 
+// Boot-record stages this driver writes (the "Boot record" section below; 1-4 are NativeCpuClock's):
+// 13 what ADMA2 came to, 14 what DDR52 came to, 32 one boot-timeline sample.
+constexpr uint32_t kRecordDma = 13, kRecordDdr = 14, kRecordTimeline = 32;
+constexpr uint32_t kTimelinePeriodMs = 5000, kTimelineSamples = 220;   // every 5 s, 18 minutes
+
 OSDefineMetaClassAndStructors(NativeSdhci, IOBlockStorageDevice)
 
 // Published for the bring-up log and the kernel symbol table, in the style of
@@ -366,6 +371,10 @@ void NativeSdhci::setupDdr()
         !(type & 4)) {
         IOLog("NativeSdhci: DDR52 not tried (sdhciddr %u, dma %u, bus %u-bit at %u Hz, device type 0x%02x)\n",
               enabled, dma ? 1 : 0, card.info().busWidth, card.info().clockHz, type);
+        char line[192];
+        snprintf(line, sizeof line, "ddr52 off: not tried (sdhciddr %u, dma %u, bus %u-bit %u Hz, type 0x%02x)",
+                 enabled, dma ? 1 : 0, card.info().busWidth, card.info().clockHz, type);
+        appendBootRecord(kRecordDdr, line);
         return;
     }
     constexpr uint32_t kChunks = 32;   // 32 x 512 KiB
@@ -411,6 +420,11 @@ void NativeSdhci::setupDdr()
         IOLog("NativeSdhci: DDR52 off: %s (host error %u phase %u status 0x%08x); 50 MHz SDR as before\n", why,
               static_cast<unsigned>(host.result().error), static_cast<unsigned>(host.result().phase),
               readHc32(kRegInterruptStatus));
+        char line[192];
+        snprintf(line, sizeof line, "ddr52 off: %s (host error %u phase %u status 0x%08x)", why,
+                 static_cast<unsigned>(host.result().error), static_cast<unsigned>(host.result().phase),
+                 readHc32(kRegInterruptStatus));
+        appendBootRecord(kRecordDdr, line);
         card.reattach();
         card.recover();
         card.setExtCsd(183, 2);
@@ -429,6 +443,11 @@ void NativeSdhci::setupDdr()
     IOLog("NativeSdhci: DDR52 on: 16 MiB at %llu KB/s (SDR %llu KB/s), reads match%s\n",
           bytes * 1000000 / (ddrNs ? ddrNs : 1), bytes * 1000000 / (sdrNs ? sdrNs : 1),
           wrote ? ", a write verified in both modes" : " (writes not tested)");
+    char line[192];
+    snprintf(line, sizeof line, "ddr52 on: %llu KB/s (SDR %llu KB/s)%s",
+             bytes * 1000000 / (ddrNs ? ddrNs : 1) / 1024, bytes * 1000000 / (sdrNs ? sdrNs : 1) / 1024,
+             wrote ? ", write verified" : "");
+    appendBootRecord(kRecordDdr, line);
 }
 
 bool NativeSdhci::busClock(void *context, u32 hz)
@@ -531,6 +550,12 @@ void NativeSdhci::setupDma()
                       "adma error 0x%02x), reads by PIO\n", static_cast<unsigned long long>(lba), count,
                       static_cast<unsigned>(host.result().error), static_cast<unsigned>(host.result().phase),
                       readHc32(kRegInterruptStatus), readHc8(kRegAdmaErrorStatus));
+                char line[192];
+                snprintf(line, sizeof line, "adma2 off: self-test at LBA %llu +%u, host error %u phase %u "
+                         "status 0x%08x adma 0x%02x", static_cast<unsigned long long>(lba), count,
+                         static_cast<unsigned>(host.result().error), static_cast<unsigned>(host.result().phase),
+                         readHc32(kRegInterruptStatus), readHc8(kRegAdmaErrorStatus));
+                appendBootRecord(kRecordDma, line);
                 dma = false;
                 card.recover();
                 return;
@@ -539,6 +564,43 @@ void NativeSdhci::setupDma()
     }
     IOLog("NativeSdhci: ADMA2 reads on (self-test matched PIO; buffer 0x%08x, table 0x%08x)\n", dmaBufferPhys,
           dmaTablePhys);
+    measureReadSpeed();
+}
+
+// One 16 MiB stretch read by ADMA2 and then by PIO, timed: the two numbers a boot's time hangs on,
+// and the only ones that compare a build with the next when the panel shows nothing.
+void NativeSdhci::measureReadSpeed()
+{
+    if (!windowFirst || windowFirst + 2 * 8192 >= windowLast) return;
+    constexpr uint32_t kChunks = 32;   // 32 x 512 KiB
+    constexpr uint64_t kBytes = 16ull << 20;
+    const uint64_t lba = windowFirst + 8192;
+    uint64_t dmaNs = 0, pioNs = 0;
+    if (dma) {
+        const uint64_t start = nowNs();
+        for (uint32_t i = 0; i < kChunks; ++i) {
+            if (!readBlocksDma(lba + static_cast<uint64_t>(i) * kMaxDmaBlocks, kMaxDmaBlocks)) {
+                dma = false;
+                card.recover();
+                return;
+            }
+        }
+        dmaNs = nowNs() - start;
+    }
+    const uint64_t start = nowNs();
+    for (uint32_t i = 0; i < kBytes / (kMaxTransferBlocks * lumia950::kLogicalBlockBytes); ++i) {
+        if (!card.readBlocks(lba + static_cast<uint64_t>(i) * kMaxTransferBlocks, kMaxTransferBlocks, bounce)) {
+            card.recover();
+            return;
+        }
+    }
+    pioNs = nowNs() - start;
+    char line[192];
+    snprintf(line, sizeof line, "read 16 MiB: adma2 %llu KB/s, pio %llu KB/s (bus %u-bit %u Hz)",
+             kBytes * 1000000 / (dmaNs ? dmaNs : 1) / 1024, kBytes * 1000000 / (pioNs ? pioNs : 1) / 1024,
+             card.info().busWidth, card.info().clockHz);
+    IOLog("NativeSdhci: %s\n", line);
+    appendBootRecord(kRecordDma, line);
 }
 
 // count blocks from lba into dmaBuffer by ADMA2, in 32 KiB descriptors.
@@ -640,7 +702,9 @@ namespace {
 
 constexpr char kLogMagic[8] = { 'N', 'A', 'T', 'L', 'O', 'G', '0', '1' };
 constexpr char kBootRecordMagic[8] = { 'B', 'O', 'O', 'T', 'R', 'E', 'C', '1' };
-constexpr uint32_t kBootRecordBlocks = 8;
+// 256 blocks (128 KB): the lifecycle lines and the boot timeline share one ring, and a boot that
+// spends minutes in the 4K signature pass needs more than eight lines to describe itself.
+constexpr uint32_t kBootRecordBlocks = 256;
 
 uint32_t be32(const uint8_t *p)
 {
@@ -698,8 +762,8 @@ void NativeSdhci::writeLogHeader()
 // ---------------------------------------------------------------------------
 // Boot record
 //
-// Eight blocks that end where the console-log header begins, so they lie past the HFS+ volume
-// exactly when the ring does (same test below). One call writes one block:
+// A ring of kBootRecordBlocks that ends where the console-log header begins, so it lies past the
+// HFS+ volume exactly when the console ring does (same test below). One call writes one block:
 //
 //   "BOOTREC1", u32 sequence, u32 stage, u64 ns since boot, u32 text bytes, text
 //
@@ -794,6 +858,55 @@ bool NativeSdhci::appendBootRecord(uint32_t stage, const char *text)
     __atomic_fetch_add(&native_sdhci_writes, 1, __ATOMIC_RELAXED);
     bootRecordSeq++;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Boot timeline
+//
+// A line every kTimelinePeriodMs for the first kTimelineSamples periods: how much the medium moved
+// in that window, how many requests carried it, whether ADMA2 and DDR52 were in use, and how far
+// the 4K code-signature pass over the shared cache had come. It is what a boot that prints nothing
+// can still say about its own time, and it costs one block of the record ring per sample.
+// ---------------------------------------------------------------------------
+
+extern "C" {
+extern volatile uint64_t cs_native4k_bytes __attribute__((weak));
+extern volatile uint64_t cs_native4k_ready_blobs __attribute__((weak));
+extern volatile uint64_t cs_native4k_cache_hits __attribute__((weak));
+extern volatile uint64_t cs_native4k_read_ticks __attribute__((weak));
+extern volatile uint64_t cs_native4k_hash_ticks __attribute__((weak));
+}
+
+void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
+{
+    NativeSdhci *driver = static_cast<NativeSdhci *>(self);
+    uint64_t lastBytes = __atomic_load_n(&native_sdhci_bytes, __ATOMIC_RELAXED);
+    for (uint32_t sample = 0; sample < kTimelineSamples; ++sample) {
+        IOSleep(kTimelinePeriodMs);
+        const uint64_t bytes = __atomic_load_n(&native_sdhci_bytes, __ATOMIC_RELAXED);
+        const uint64_t reads = __atomic_load_n(&native_sdhci_reads, __ATOMIC_RELAXED);
+        const uint64_t writes = __atomic_load_n(&native_sdhci_writes, __ATOMIC_RELAXED);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        char line[480];
+        snprintf(line, sizeof line,
+                 "t=%llu ms io=%llu MB (+%llu) r=%llu w=%llu | bus %u-bit %u Hz ddr %u dma %u | "
+                 "cs4k %llu MB blobs %llu hit %llu read %llu ms hash %llu ms",
+                 static_cast<unsigned long long>(ns / 1000000),
+                 static_cast<unsigned long long>(bytes >> 20),
+                 static_cast<unsigned long long>((bytes - lastBytes) >> 20),
+                 static_cast<unsigned long long>(reads),
+                 static_cast<unsigned long long>(writes),
+                 driver->card.info().busWidth, driver->card.info().clockHz,
+                 driver->ddr ? 1u : 0u, driver->dma ? 1u : 0u,
+                 &cs_native4k_bytes ? static_cast<unsigned long long>(cs_native4k_bytes >> 20) : 0ULL,
+                 &cs_native4k_ready_blobs ? static_cast<unsigned long long>(cs_native4k_ready_blobs) : 0ULL,
+                 &cs_native4k_cache_hits ? static_cast<unsigned long long>(cs_native4k_cache_hits) : 0ULL,
+                 &cs_native4k_read_ticks ? static_cast<unsigned long long>(cs_native4k_read_ticks / 19200) : 0ULL,
+                 &cs_native4k_hash_ticks ? static_cast<unsigned long long>(cs_native4k_hash_ticks / 19200) : 0ULL);
+        if (!driver->appendBootRecord(kRecordTimeline, line)) break;
+        lastBytes = bytes;
+    }
 }
 
 void NativeSdhci::flushConsoleLog(bool panicking)
@@ -1033,6 +1146,13 @@ bool NativeSdhci::start(IOService *provider)
                  static_cast<unsigned long long>(blockCount), card.info().busWidth, card.info().clockHz,
                  ddr ? 1 : 0, dma ? 1 : 0, card.writable() ? "writable" : "read-only");
         appendBootRecord(10, line);
+    }
+    if (bootRecordOpen) {
+        thread_t timeline = nullptr;
+        if (kernel_thread_start(reinterpret_cast<thread_continue_t>(bootTimelineThread), this,
+                                &timeline) == KERN_SUCCESS) {
+            thread_deallocate(timeline);
+        }
     }
     return true;
 }
