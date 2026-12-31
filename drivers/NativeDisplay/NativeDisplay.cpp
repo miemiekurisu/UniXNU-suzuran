@@ -512,6 +512,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
+	/*
+	 * Re-arm before the frame copy. setTimeoutUS counts from now, so re-arming after a copy that
+	 * took 50-110 ms made the period 83-143 ms (7-12 fps) instead of the 33 ms asked for; the
+	 * copy now only delays the work, not the clock.
+	 */
+	sender->setTimeoutUS(fb->fVsyncUS);
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
 		(uint32_t)now, (uint32_t)(now >> 32),
@@ -539,7 +545,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				}
 			}
 		}
-		sender->setTimeoutUS(fb->fVsyncUS);
 		return;
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
@@ -556,7 +561,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		fb->present(rec);
 		IOFreeData(rec, NATIVE_FB_SWAP_REC_SIZE);
 	}
-	sender->setTimeoutUS(fb->fVsyncUS);
 }
 
 void
@@ -775,6 +779,8 @@ AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy
     int32_t w, int32_t h)
 {
 	static int32_t cols[4096];      /* surface column per framebuffer column, -1 = not this layer */
+	static uint32_t row[4096];      /* one surface row, read whole */
+	static uint32_t outrow[4096];   /* one framebuffer row, assembled in cached memory */
 
 	if (w > (int32_t)s->width - sx) {
 		w = (int32_t)s->width - sx;
@@ -782,7 +788,8 @@ AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy
 	if (h > (int32_t)s->height - sy) {
 		h = (int32_t)s->height - sy;
 	}
-	if (src == 0 || w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 || s->memory == NULL ||
+	if (src == 0 || w <= 0 || h <= 0 || w > 4096 || s->elementWidth != 1 || s->elementHeight != 1 ||
+	    s->memory == NULL ||
 	    (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4 >
 	    s->memory->getLength()) {
 		return;
@@ -792,32 +799,48 @@ AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy
 		cols[px] = (lx >= dx && lx < dx + w) ? sx + (lx - dx) : -1;
 	}
 	/*
-	 * A row of the surface is read whole into `row` first, then picked from: a surface in the GPU's
-	 * memory (write-combined, not cached: the window server's screen with zero copy, boot 57) read a
-	 * pixel at a time made every frame's copy slow; read in one go it streams.
+	 * The layer covers one contiguous span of the canvas row. Assemble that span in `outrow`, in
+	 * cached memory, and copy it to the panel in one go: the panel is write-combined, so a store a
+	 * pixel at a time (1079 branches and four-byte stores a row) was the cost of every frame.
 	 */
-	static uint32_t row[4096];
-	int32_t read = -1;
-	uint64_t began = mach_absolute_time();
-	if (w > 4096) {
+	uint32_t px0 = (uint32_t)(((uint64_t)dx * fFitW + fLogicalW - 1) / fLogicalW);
+	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) * fFitW + fLogicalW - 1) / fLogicalW);
+	if (px0 > fFitW) {
+		px0 = fFitW;
+	}
+	if (px1 > fFitW) {
+		px1 = fFitW;
+	}
+	if (px1 <= px0) {
 		return;
 	}
+	uint32_t span = px1 - px0;
+	/*
+	 * A row of the surface is read whole into `row` first, then picked from: a surface in the GPU's
+	 * memory (write-combined, not cached: the window server's screen with zero copy, boot 57) read a
+	 * pixel at a time made every frame's copy slow; read in one go it streams. A row the vertical
+	 * scale repeats (1920 of 1334 here) is picked once and copied again.
+	 */
+	int32_t read = -1, built = -1;
+	uint64_t began = mach_absolute_time();
 	for (uint32_t py = 0; py < fFitH; py++) {
 		int32_t ly = (int32_t)(((uint64_t)py * fLogicalH) / fFitH);
 		if (ly < dy || ly >= dy + h) {
 			continue;
 		}
-		if (ly != read) {
-			memcpy(row, (const void *)(src + s->offset + (uint64_t)(sy + (ly - dy)) * s->bytesPerRow + (uint64_t)sx * 4),
-			    (size_t)w * 4);
-			read = ly;
-		}
-		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)(fFitY + py) * fRowBytes + (uint64_t)fFitX * 4);
-		for (uint32_t px = 0; px < fFitW; px++) {
-			if (cols[px] >= 0) {
-				out[px] = row[cols[px] - sx];
+		if (ly != built) {
+			if (ly != read) {
+				memcpy(row, (const void *)(src + s->offset + (uint64_t)(sy + (ly - dy)) * s->bytesPerRow + (uint64_t)sx * 4),
+				    (size_t)w * 4);
+				read = ly;
 			}
+			for (uint32_t px = px0; px < px1; px++) {
+				outrow[px] = row[cols[px] - sx];
+			}
+			built = ly;
 		}
+		memcpy((void *)(fPixels + (uint64_t)(fFitY + py) * fRowBytes + (uint64_t)(fFitX + px0) * 4),
+		    outrow + px0, (size_t)span * 4);
 	}
 	/* how long the copies take: a line for every 300 */
 	static uint64_t spent, count, longest;
