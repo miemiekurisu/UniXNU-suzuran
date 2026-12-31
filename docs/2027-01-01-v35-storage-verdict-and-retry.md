@@ -75,5 +75,17 @@ in total), and each line now carries:
 - kernel.macho `f1666a166f4c0a35ac3d3c4a978b707b0efd21e0467936f5ffb48bbf0bf46c04` (56,672,256 B)
 - cmdline: v34's (`nativea53=0 nativegpu=0`), so any change against v34 is the storage driver's.
 
+## 7. A control image beside v35
+
+v35 keeps DDR52 on and loads an existing hash cache. Both are the two things a boot can get wrong for
+reasons outside this driver's control, so `loader-xnu-full33-sumire-v35safe.img` is the same kernel
+with two boot-args added:
+
+- `sdhciddr=0` -- stay at 50 MHz SDR, the timing Sony's kernel actually runs this eMMC at;
+- `cs4kcache=2` -- ignore `/private/var/db/native4k-*.bin` and rewrite it, so a cache saved while
+  reads were returning data whose CRC verdict landed late cannot poison the next boot.
+
+Its sha256 is `c41c012be9c1b484c0e9f9adf1425946affbde77c2bba91b11a028a6f94c46ae`. Booting it answers
+one question: does the stall past `blobs 0 -> 1` follow the DDR/cache pair or not.
 Boot it with `fastboot boot`; the record is read back from userdata with
 `tools/phone/pull-bootrec.sh` / `parse-bootrec.py`.
