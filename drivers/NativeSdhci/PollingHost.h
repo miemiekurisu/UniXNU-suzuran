@@ -94,6 +94,8 @@ private:
     bool issue(u8 index, u32 argument, ResponseType type, const DataPhase *data, u32 response[4]);
     bool moveData(const DataPhase &data);
     bool waitStatus(u32 wanted, u32 &remaining, HostPhase phase, HostError timeout);
+    // Read the status once more, briefly, after a data completion bit: a DDR52 verdict lands late.
+    bool settleDataVerdict();
     bool fail(HostError error, HostPhase phase, u32 status = 0);
     void acknowledge(u32 status);
     bool validIo() const;

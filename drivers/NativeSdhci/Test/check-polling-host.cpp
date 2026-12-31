@@ -83,6 +83,8 @@ struct FakeHost {
     u32 admaHigh = 0xffffffff;
     u32 dmaBlocks = 0;
     bool admaFault = false;
+    // Emit the data verdict one poll after the completion bit, as the QSDCC host does in DDR52.
+    bool lateCrc = false;
     u16 blockSize = 0;
     u16 blockCount = 0;
     u8 activeCommand = 0;
@@ -182,6 +184,9 @@ struct FakeHost {
             if (!missingTransfer && !transferEmitted && completionPolls >= completionAfter) {
                 transferEmitted = true;
                 emit(kIntTransferComplete);
+            } else if (lateCrc && transferEmitted && !errorEmitted) {
+                errorEmitted = true;
+                emit(errorBits);
             }
         }
     }
@@ -873,6 +878,22 @@ void testDmaReads()
     fake.admaFault = true;
     expect(!host.readBlocksDma(kCmd18ReadMultiple, 100, 0x1000, 8), "ADMA error fails the read");
     expect(host.result().error == HostError::Controller, "ADMA error is a controller error");
+
+    fake.admaFault = false;
+    expect(host.start(), "host restarts after the ADMA error");
+    fake.lateCrc = true;
+    expect(!host.readBlocksDma(kCmd18ReadMultiple, 100, 0x1000, 8),
+           "a CRC that lands after the completion bit fails the ADMA2 read");
+    expect(host.result().error == HostError::Controller && (host.result().interruptStatus & kErrDataCrc),
+           "the late CRC is a controller error at the transfer phase");
+    fake.lateCrc = false;
+    expect(host.start() && host.readBlocksDma(kCmd18ReadMultiple, 100, 0x1000, 8),
+           "DMA reads work again after the late CRC");
+    fake.lateCrc = true;
+    expect(!host.readBlocks(kCmd18ReadMultiple, 1, bytes.data(), 2),
+           "a CRC that lands after the completion bit fails a PIO read too");
+    fake.lateCrc = false;
+    expect(host.start(), "host restarts after the late CRC refusals");
 
     FakeHost cardFake;
     PollingHost cardHost;

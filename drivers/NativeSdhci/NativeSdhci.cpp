@@ -38,7 +38,10 @@ using namespace sdhci;
 // Boot-record stages this driver writes (the "Boot record" section below; 1-4 are NativeCpuClock's):
 // 13 what ADMA2 came to, 14 what DDR52 came to, 32 one boot-timeline sample.
 constexpr uint32_t kRecordDma = 13, kRecordDdr = 14, kRecordTimeline = 32;
-constexpr uint32_t kTimelinePeriodMs = 5000, kTimelineSamples = 220;   // every 5 s, 18 minutes
+// Every 5 s for the first two minutes, then every 30 s to 40 minutes: a boot that stalls leaves the
+// fast period to show what it was doing, and the slow one to show for how long it stayed there.
+constexpr uint32_t kTimelineFastPeriodMs = 5000, kTimelineFastSamples = 24;
+constexpr uint32_t kTimelineSlowPeriodMs = 30000, kTimelineSlowSamples = 56;
 
 OSDefineMetaClassAndStructors(NativeSdhci, IOBlockStorageDevice)
 
@@ -386,15 +389,32 @@ void NativeSdhci::setupDdr()
         card.recover();
         return;
     }
+    // Boot 34 read DDR52 data with a data CRC on the first start after power-on and the same 16 MiB
+    // cleanly on the next start of the same image, so a failed attempt is worth repeating. The host
+    // must be back in SDR before the card leaves DDR52, hence the full unwind between attempts.
+    constexpr uint32_t kDdrAttempts = 3;
     const char *why = nullptr;
-    if (!switchDdr(true)) {
-        why = "the switch failed";
-    } else if (!hashRange(lba, kChunks, dual, &ddrNs)) {
-        why = "a DDR read failed";
-    } else if (memcmp(sdr, dual, sizeof sdr) != 0) {
-        why = "DDR reads differ from SDR reads";
-    } else if (!card.readBlocks(lba + 12345, 1, pioDdr) || memcmp(pioSdr, pioDdr, sizeof pioSdr) != 0) {
-        why = "a PIO read differs";
+    uint32_t attempt = 0;
+    for (; attempt < kDdrAttempts; ++attempt) {
+        why = nullptr;
+        if (!switchDdr(true)) {
+            why = "the switch failed";
+        } else if (!hashRange(lba, kChunks, dual, &ddrNs)) {
+            why = "a DDR read failed";
+        } else if (memcmp(sdr, dual, sizeof sdr) != 0) {
+            why = "DDR reads differ from SDR reads";
+        } else if (!card.readBlocks(lba + 12345, 1, pioDdr) || memcmp(pioSdr, pioDdr, sizeof pioSdr) != 0) {
+            why = "a PIO read differs";
+        }
+        if (!why) break;
+        IOLog("NativeSdhci: DDR52 attempt %u of %u failed: %s (status 0x%08x), back to 50 MHz SDR\n",
+              attempt + 1, kDdrAttempts, why, readHc32(kRegInterruptStatus));
+        card.reattach();
+        card.recover();
+        card.setExtCsd(183, 2);
+        ddr = false;
+        setBusClock(lumia950::kHighSpeedHz);
+        card.recover();
     }
     bool wrote = false;
     if (!why && card.writable() && windowLast > windowFirst) {
@@ -440,13 +460,14 @@ void NativeSdhci::setupDdr()
         return;
     }
     const uint64_t bytes = static_cast<uint64_t>(kChunks) * kMaxDmaBlocks * lumia950::kLogicalBlockBytes;
-    IOLog("NativeSdhci: DDR52 on: 16 MiB at %llu KB/s (SDR %llu KB/s), reads match%s\n",
+    IOLog("NativeSdhci: DDR52 on (attempt %u of %u): 16 MiB at %llu KB/s (SDR %llu KB/s), reads match%s\n",
+          attempt + 1, kDdrAttempts,
           bytes * 1000000 / (ddrNs ? ddrNs : 1), bytes * 1000000 / (sdrNs ? sdrNs : 1),
           wrote ? ", a write verified in both modes" : " (writes not tested)");
     char line[192];
-    snprintf(line, sizeof line, "ddr52 on: %llu KB/s (SDR %llu KB/s)%s",
+    snprintf(line, sizeof line, "ddr52 on: %llu KB/s (SDR %llu KB/s), attempt %u%s",
              bytes * 1000000 / (ddrNs ? ddrNs : 1) / 1024, bytes * 1000000 / (sdrNs ? sdrNs : 1) / 1024,
-             wrote ? ", write verified" : "");
+             attempt + 1, wrote ? ", write verified" : "");
     appendBootRecord(kRecordDdr, line);
 }
 
@@ -875,14 +896,27 @@ extern volatile uint64_t cs_native4k_ready_blobs __attribute__((weak));
 extern volatile uint64_t cs_native4k_cache_hits __attribute__((weak));
 extern volatile uint64_t cs_native4k_read_ticks __attribute__((weak));
 extern volatile uint64_t cs_native4k_hash_ticks __attribute__((weak));
+extern unsigned long cs_native4k_page_checks __attribute__((weak));
 }
 
 void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
 {
     NativeSdhci *driver = static_cast<NativeSdhci *>(self);
     uint64_t lastBytes = __atomic_load_n(&native_sdhci_bytes, __ATOMIC_RELAXED);
-    for (uint32_t sample = 0; sample < kTimelineSamples; ++sample) {
-        IOSleep(kTimelinePeriodMs);
+    const uint32_t samples = kTimelineFastSamples + kTimelineSlowSamples;
+    uint32_t gated = 0;
+    for (uint32_t sample = 0; sample < samples; ++sample) {
+        IOSleep(sample < kTimelineFastSamples ? kTimelineFastPeriodMs : kTimelineSlowPeriodMs);
+        // Every sample is appended with the storage gate held. If another thread holds it, that is
+        // itself the finding -- a transfer that has not come back -- so count the periods instead of
+        // blocking on the same lock and going silent.
+        if (driver->gate) {
+            if (!IOLockTryLock(driver->gate)) {
+                ++gated;
+                continue;
+            }
+            IOLockUnlock(driver->gate);
+        }
         const uint64_t bytes = __atomic_load_n(&native_sdhci_bytes, __ATOMIC_RELAXED);
         const uint64_t reads = __atomic_load_n(&native_sdhci_reads, __ATOMIC_RELAXED);
         const uint64_t writes = __atomic_load_n(&native_sdhci_writes, __ATOMIC_RELAXED);
@@ -891,7 +925,7 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
         char line[480];
         snprintf(line, sizeof line,
                  "t=%llu ms io=%llu MB (+%llu) r=%llu w=%llu | bus %u-bit %u Hz ddr %u dma %u | "
-                 "cs4k %llu MB blobs %llu hit %llu read %llu ms hash %llu ms",
+                 "cs4k %llu MB blobs %llu hit %llu pages %lu read %llu ms hash %llu ms gated %u",
                  static_cast<unsigned long long>(ns / 1000000),
                  static_cast<unsigned long long>(bytes >> 20),
                  static_cast<unsigned long long>((bytes - lastBytes) >> 20),
@@ -902,9 +936,12 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
                  &cs_native4k_bytes ? static_cast<unsigned long long>(cs_native4k_bytes >> 20) : 0ULL,
                  &cs_native4k_ready_blobs ? static_cast<unsigned long long>(cs_native4k_ready_blobs) : 0ULL,
                  &cs_native4k_cache_hits ? static_cast<unsigned long long>(cs_native4k_cache_hits) : 0ULL,
+                 &cs_native4k_page_checks ? cs_native4k_page_checks : 0UL,
                  &cs_native4k_read_ticks ? static_cast<unsigned long long>(cs_native4k_read_ticks / 19200) : 0ULL,
-                 &cs_native4k_hash_ticks ? static_cast<unsigned long long>(cs_native4k_hash_ticks / 19200) : 0ULL);
+                 &cs_native4k_hash_ticks ? static_cast<unsigned long long>(cs_native4k_hash_ticks / 19200) : 0ULL,
+                 gated);
         if (!driver->appendBootRecord(kRecordTimeline, line)) break;
+        gated = 0;
         lastBytes = bytes;
     }
 }

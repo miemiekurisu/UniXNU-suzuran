@@ -20,6 +20,8 @@ constexpr u32 kOperatingConditionPolls = 1000;
 constexpr u32 kProgramPolls = 2000;
 constexpr u8 kExtCsdBusWidth = 183;
 constexpr u8 kExtCsdHsTiming = 185;
+// Status reads after a data completion bit before its verdict is trusted (see settleDataVerdict).
+constexpr u32 kLateVerdictPolls = 8;
 
 u32 cardState(u32 response)
 {
@@ -105,6 +107,20 @@ bool PollingHost::waitStatus(u32 wanted, u32 &remaining, HostPhase phase, HostEr
         io.delayUs(io.context, limits.delayUs);
     }
     return fail(timeout, phase, status);
+}
+
+// The completion bit can be latched before the data verdict: boot 34 recorded status 0x00200000 (data
+// CRC) with no error at the completion edge, so a corrupt DDR52 read looked successful and only the
+// caller's hash comparison noticed. Watch the status for a short window after the completion bit.
+bool PollingHost::settleDataVerdict()
+{
+    for (u32 poll = 0; poll < kLateVerdictPolls; ++poll) {
+        io.delayUs(io.context, limits.delayUs);
+        const u32 status = io.read32(io.context, kRegInterruptStatus);
+        lastStatus = status;
+        if (status & kErrorStatus) return fail(HostError::Controller, HostPhase::Transfer, status);
+    }
+    return true;
 }
 
 bool PollingHost::issue(u8 index, u32 argument, ResponseType type, const DataPhase *data, u32 response[4])
@@ -205,6 +221,7 @@ bool PollingHost::moveData(const DataPhase &data)
         // The host walks the descriptor table; an ADMA error (or any other) ends the wait.
         u32 remaining = limits.transferPolls;
         if (!waitStatus(kIntTransferComplete, remaining, HostPhase::Transfer, HostError::DataTimeout)) return false;
+        if (!settleDataVerdict()) return false;
         acknowledge(kIntTransferComplete);
         last.bytesTransferred = data.blocks * 512;
         return true;
@@ -251,6 +268,7 @@ bool PollingHost::moveData(const DataPhase &data)
     if (!waitStatus(kIntTransferComplete, remaining, HostPhase::Transfer, HostError::DataTimeout)) {
         return false;
     }
+    if (!settleDataVerdict()) return false;
     acknowledge(kIntTransferComplete);
     last.bytesTransferred = data.blocks * 512;
     return true;
