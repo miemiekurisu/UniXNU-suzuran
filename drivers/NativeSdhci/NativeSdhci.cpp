@@ -639,6 +639,8 @@ extern volatile uint64_t native_console_ring_head;
 namespace {
 
 constexpr char kLogMagic[8] = { 'N', 'A', 'T', 'L', 'O', 'G', '0', '1' };
+constexpr char kBootRecordMagic[8] = { 'B', 'O', 'O', 'T', 'R', 'E', 'C', '1' };
+constexpr uint32_t kBootRecordBlocks = 8;
 
 uint32_t be32(const uint8_t *p)
 {
@@ -691,6 +693,107 @@ void NativeSdhci::writeLogHeader()
     putLe64(header + 32, logLost);
     putLe64(header + 40, logFlushes);
     writeLogBlocks(logHeaderLba, 1, header);
+}
+
+// ---------------------------------------------------------------------------
+// Boot record
+//
+// Eight blocks that end where the console-log header begins, so they lie past the HFS+ volume
+// exactly when the ring does (same test below). One call writes one block:
+//
+//   "BOOTREC1", u32 sequence, u32 stage, u64 ns since boot, u32 text bytes, text
+//
+// Sequences count across boots; a reader looks for the highest. The console log starts only once
+// the storage stack is up, so a boot that stops before that used to leave nothing behind. Every
+// driver that starts early can now leave one line here (native_sdhci_boot_record).
+// ---------------------------------------------------------------------------
+
+static NativeSdhci *gBootRecordDriver = nullptr;
+
+extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text)
+{
+    return gBootRecordDriver && gBootRecordDriver->appendBootRecord(stage, text);
+}
+
+bool NativeSdhci::openBootRecord()
+{
+    if (bootRecordOpen) return true;
+    if (bootRecordTried) return false;
+    bootRecordTried = true;
+    if (!card.writable() || windowLast <= windowFirst ||
+        windowLast < lumia950::kConsoleLogBlocks + kBootRecordBlocks + 2) {
+        bootRecordWhy = "writes are off";
+        return false;
+    }
+    bootRecordLba = windowLast - lumia950::kConsoleLogBlocks - kBootRecordBlocks;
+    alignas(8) uint8_t block[lumia950::kLogicalBlockBytes];
+    IOLockLock(gate);
+    const bool read = online && readBlocksPio(windowFirst + 2, 1, block);
+    IOLockUnlock(gate);
+    if (!read) {
+        bootRecordWhy = "the volume header did not read";
+        return false;
+    }
+    const bool hfs = block[0] == 'H' && (block[1] == '+' || block[1] == 'X');
+    const uint64_t volumeBlocks = static_cast<uint64_t>(be32(block + 44)) * be32(block + 40) /
+                                  lumia950::kLogicalBlockBytes;
+    if (!hfs || windowFirst + volumeBlocks > bootRecordLba) {
+        bootRecordWhy = hfs ? "the HFS+ volume reaches the record blocks" : "no HFS+ volume header";
+        return false;
+    }
+    uint32_t last = 0;
+    for (uint32_t i = 0; i < kBootRecordBlocks; ++i) {
+        IOLockLock(gate);
+        const bool ok = online && readBlocksPio(bootRecordLba + i, 1, block);
+        IOLockUnlock(gate);
+        if (!ok) continue;
+        if (memcmp(block, kBootRecordMagic, sizeof kBootRecordMagic) == 0) {
+            const uint32_t seq = static_cast<uint32_t>(block[8]) | (static_cast<uint32_t>(block[9]) << 8) |
+                                 (static_cast<uint32_t>(block[10]) << 16) | (static_cast<uint32_t>(block[11]) << 24);
+            if (seq > last) last = seq;
+        }
+    }
+    bootRecordSeq = last + 1;
+    bootRecordOpen = true;
+    return true;
+}
+
+bool NativeSdhci::appendBootRecord(uint32_t stage, const char *text)
+{
+    if (!openBootRecord()) {
+        IOLog("NativeSdhci: no boot record: %s\n", bootRecordWhy ? bootRecordWhy : "unknown");
+        return false;
+    }
+    if (!text) text = "";
+    size_t length = strlen(text);
+    if (length > sizeof(uint8_t[lumia950::kLogicalBlockBytes]) - 32) {
+        length = sizeof(uint8_t[lumia950::kLogicalBlockBytes]) - 32;
+    }
+    alignas(8) uint8_t block[lumia950::kLogicalBlockBytes] = {};
+    memcpy(block, kBootRecordMagic, sizeof kBootRecordMagic);
+    putLe32(block + 8, bootRecordSeq);
+    putLe32(block + 12, stage);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    putLe64(block + 16, ns);
+    putLe32(block + 24, static_cast<uint32_t>(length));
+    memcpy(block + 32, text, length);
+    const uint64_t lba = bootRecordLba + (bootRecordSeq % kBootRecordBlocks);
+    IOLockLock(gate);
+    bool ok = online && card.writeBlocks(lba, 1, block);
+    if (!ok) {
+        card.recover();
+        ok = online && card.writeBlocks(lba, 1, block);
+    }
+    IOLockUnlock(gate);
+    if (!ok) {
+        IOLog("NativeSdhci: boot record write at LBA %llu failed (%s)\n",
+              static_cast<unsigned long long>(lba), hostErrorName(host.result().error));
+        return false;
+    }
+    __atomic_fetch_add(&native_sdhci_writes, 1, __ATOMIC_RELAXED);
+    bootRecordSeq++;
+    return true;
 }
 
 void NativeSdhci::flushConsoleLog(bool panicking)
@@ -762,7 +865,14 @@ void NativeSdhci::startConsoleLog()
 {
     uint32_t enable = 1;
     PE_parse_boot_argn("nativelog", &enable, sizeof(enable));
-    if (!enable || !card.writable() || windowLast <= windowFirst) return;
+    if (!enable) {
+        appendBootRecord(11, "natlog: off (nativelog=0)");
+        return;
+    }
+    if (!card.writable() || windowLast <= windowFirst) {
+        appendBootRecord(11, "natlog: no write window");
+        return;
+    }
 
     logDataLba = windowLast + 1 - lumia950::kConsoleLogBlocks;
     logHeaderLba = logDataLba - 1;
@@ -770,7 +880,10 @@ void NativeSdhci::startConsoleLog()
     IOLockLock(gate);
     const bool read = readBlocksPio(windowFirst + 2, 1, block);
     IOLockUnlock(gate);
-    if (!read) return;
+    if (!read) {
+        appendBootRecord(11, "natlog: the volume header did not read");
+        return;
+    }
     const bool hfs = block[0] == 'H' && (block[1] == '+' || block[1] == 'X');
     const uint64_t volumeBlocks = static_cast<uint64_t>(be32(block + 44)) * be32(block + 40) /
                                   lumia950::kLogicalBlockBytes;
@@ -778,13 +891,20 @@ void NativeSdhci::startConsoleLog()
         IOLog("NativeSdhci: no console log: %s volume of %llu blocks reaches the ring at LBA %llu\n",
               hfs ? "HFS+" : "no HFS+", static_cast<unsigned long long>(volumeBlocks),
               static_cast<unsigned long long>(logHeaderLba));
+        char line[160];
+        snprintf(line, sizeof line, "natlog: %s volume %llu blocks, ring header %llu", hfs ? "HFS+" : "no HFS+",
+                 static_cast<unsigned long long>(volumeBlocks), static_cast<unsigned long long>(logHeaderLba));
+        appendBootRecord(11, line);
         return;
     }
 
     IOLockLock(gate);
     const bool readHeader = readBlocksPio(logHeaderLba, 1, block);
     IOLockUnlock(gate);
-    if (!readHeader) return;
+    if (!readHeader) {
+        appendBootRecord(11, "natlog: the ring header did not read");
+        return;
+    }
     if (memcmp(block, kLogMagic, sizeof kLogMagic) == 0 && be32(block + 16) != 0) {
         const uint64_t previous = le64(block + 8);
         logBootBase = (previous + lumia950::kLogicalBlockBytes - 1) &
@@ -797,13 +917,19 @@ void NativeSdhci::startConsoleLog()
     }
 
     logBuffer = static_cast<uint8_t *>(IOMallocAligned(kMaxTransferBlocks * lumia950::kLogicalBlockBytes, 64));
-    if (!logBuffer) return;
+    if (!logBuffer) {
+        appendBootRecord(11, "natlog: no log buffer");
+        return;
+    }
     logging = true;
 
     memset(block, 0, sizeof block);
     snprintf(reinterpret_cast<char *>(block), sizeof block, "\n===== NATLOG boot %u =====\n", logBoot);
     const uint64_t markerSlot = (logBootBase / lumia950::kLogicalBlockBytes) % lumia950::kConsoleLogBlocks;
-    if (!writeLogBlocks(logDataLba + markerSlot, 1, block)) return;
+    if (!writeLogBlocks(logDataLba + markerSlot, 1, block)) {
+        appendBootRecord(11, "natlog: the marker write failed");
+        return;
+    }
     writeLogHeader();
 
     thread_t thread = nullptr;
@@ -811,6 +937,7 @@ void NativeSdhci::startConsoleLog()
         KERN_SUCCESS) {
         logging = false;
         IOLog("NativeSdhci: console log thread did not start\n");
+        appendBootRecord(11, "natlog: the flush thread did not start");
         return;
     }
     thread_deallocate(thread);
@@ -818,6 +945,10 @@ void NativeSdhci::startConsoleLog()
     IOLog("NativeSdhci: console log boot %u at LBA %llu (+%u ring blocks), stream offset %llu\n",
           logBoot, static_cast<unsigned long long>(logHeaderLba), lumia950::kConsoleLogBlocks,
           static_cast<unsigned long long>(logBootBase));
+    char line[160];
+    snprintf(line, sizeof line, "natlog: boot %u header %llu ring %u", logBoot,
+             static_cast<unsigned long long>(logHeaderLba), lumia950::kConsoleLogBlocks);
+    appendBootRecord(12, line);
 }
 
 bool NativeSdhci::probeCard()
@@ -894,7 +1025,15 @@ bool NativeSdhci::start(IOService *provider)
           static_cast<unsigned long long>(capacityBytes),
           card.writable() ? "writable in the window above" : "read-only");
     registerService();
+    gBootRecordDriver = this;
     startConsoleLog();
+    {
+        char line[192];
+        snprintf(line, sizeof line, "sdhci up: %llu blocks, %u-bit %u Hz, ddr %u, dma %u, %s",
+                 static_cast<unsigned long long>(blockCount), card.info().busWidth, card.info().clockHz,
+                 ddr ? 1 : 0, dma ? 1 : 0, card.writable() ? "writable" : "read-only");
+        appendBootRecord(10, line);
+    }
     return true;
 }
 
@@ -905,6 +1044,7 @@ void NativeSdhci::stop(IOService *provider)
         online = false;
         IOLockUnlock(gate);
     }
+    if (gBootRecordDriver == this) gBootRecordDriver = nullptr;
     card.detach();
     host.stop();
     __atomic_store_n(&native_sdhci_ready, 0, __ATOMIC_RELAXED);

@@ -70,11 +70,15 @@ private:
     void startConsoleLog();
     bool writeLogBlocks(uint64_t lba, uint32_t count, const uint8_t *bytes);
     void writeLogHeader();
+    bool openBootRecord();
 
 public:
     // panicking: called from the panic path with everything else stopped; takes no lock and logs
     // nothing (native_panic_flush).
     void flushConsoleLog(bool panicking = false);
+    // One line of boot evidence on the medium (native_sdhci_boot_record): written from the drivers
+    // that come up before the console log, so a boot that stops early still leaves a trace.
+    bool appendBootRecord(uint32_t stage, const char *text);
 
 private:
     static void consoleLogThread(void *self, wait_result_t);
@@ -126,6 +130,12 @@ private:
     bool     logging = false;
     bool     logPanicking = false;
     uint8_t *logBuffer = nullptr;   // kMaxTransferBlocks * 512 bytes
+    // Boot record: eight blocks that end where the console-log header begins.
+    uint64_t    bootRecordLba = 0;
+    uint32_t    bootRecordSeq = 0;
+    bool        bootRecordOpen = false;
+    bool        bootRecordTried = false;
+    const char *bootRecordWhy = nullptr;
     sdhci::PollingHost host;
     sdhci::WarmCard card;
 };

@@ -78,6 +78,41 @@ constexpr uint32_t kPllA = 0x40;                    // the second PLL of each bl
 constexpr uint32_t kMuxOffset = 0x54;               // MUX_OFFSET: lf sel [2:1], hf sel [4:3], div [9:8]
 constexpr uint32_t kXoKHz = 19200;
 
+// --- boot record (NativeSdhci) ---
+// The medium keeps eight blocks of evidence that survive a stop or a power cut (see
+// NativeSdhci::appendBootRecord). The console log only starts once the whole storage stack is up, so
+// the first lines of a boot used to be invisible; these are the first lines.
+extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __attribute__((weak));
+
+constexpr uint32_t kRecordClocksEarly = 1, kRecordClocksRaised = 2, kRecordCpuEarly = 3, kRecordCpuLate = 4;
+
+bool bootRecord(uint32_t stage, const char *text, int tries)
+{
+    if (!native_sdhci_boot_record) return false;
+    for (int i = 0; i < tries; ++i) {
+        if (native_sdhci_boot_record(stage, text)) return true;
+        IOSleep(500);
+    }
+    return false;
+}
+
+// PLL/mux state of both clusters (register reads only: no SPMI before NativeTouch has probed).
+bool describeClocks(char *out, size_t cap)
+{
+    Window c0pll, c1pll, c0mux, c1mux;
+    if (!c0pll.open(kC0Pll, 0x1000) || !c1pll.open(kC1Pll, 0x1000) || !c0mux.open(kC0Mux, 0x1000) ||
+        !c1mux.open(kC1Mux, 0x1000)) {
+        return false;
+    }
+    const uint32_t a53 = c0mux.read(kMuxOffset), a57 = c1mux.read(kMuxOffset);
+    snprintf(out, cap,
+             "clk a53 pll0 %x L%u pll1 %x L%u mux %x lf%u div%u | a57 pll0 %x L%u pll1 %x L%u mux %x lf%u div%u",
+             c0pll.read(kPllMode), c0pll.read(kPllL), c0pll.read(kPllA + kPllMode), c0pll.read(kPllA + kPllL), a53,
+             (a53 >> 1) & 3, (a53 >> 8) & 3, c1pll.read(kPllMode), c1pll.read(kPllL), c1pll.read(kPllA + kPllMode),
+             c1pll.read(kPllA + kPllL), a57, (a57 >> 1) & 3, (a57 >> 8) & 3);
+    return true;
+}
+
 void logPll(const char *name, const Window &w, uint32_t at)
 {
     const uint32_t l = w.read(at + kPllL);
@@ -584,29 +619,85 @@ uint32_t sampleMHz(uint32_t &mpidr)
 
 uint32_t gDone;
 
-void measureThread(void *, wait_result_t)
+// Each measuring thread keeps its own slots: the scheduler may move it between cores while it samples.
+constexpr uint32_t kSampleSlots = kThreads, kSeenPerSlot = 4;
+
+Sample gSamples[kSampleSlots][kSeenPerSlot];
+
+void sampleWorker(void *arg, wait_result_t)
 {
-    Sample seen[kThreads] = {};
-    for (uint32_t round = 0; round < kRounds; ++round) {
-        uint32_t mpidr = 0;
-        const uint32_t mhz = sampleMHz(mpidr);
-        for (Sample &s : seen) {
-            if (s.count && s.mpidr != mpidr) continue;
-            if (!s.count || mhz < s.minMHz) s.minMHz = mhz;
-            if (mhz > s.maxMHz) s.maxMHz = mhz;
-            s.mpidr = mpidr;
-            ++s.count;
-            break;
-        }
-        IODelay(2000);   // stay runnable so the other threads keep the other cores
-    }
-    for (const Sample &s : seen) {
-        if (s.count) {
-            IOLog("NativeCpuClock: cpu mpidr 0x%03x: %u-%u MHz (%u samples)\n", s.mpidr, s.minMHz, s.maxMHz,
-                  s.count);
+    const uintptr_t slot = reinterpret_cast<uintptr_t>(arg);
+    if (slot < kSampleSlots) {
+        Sample *seen = gSamples[slot];
+        for (uint32_t round = 0; round < kRounds; ++round) {
+            uint32_t mpidr = 0;
+            const uint32_t mhz = sampleMHz(mpidr);
+            Sample *s = nullptr;
+            for (uint32_t i = 0; i < kSeenPerSlot; ++i) {
+                if (seen[i].count && seen[i].mpidr == mpidr) { s = &seen[i]; break; }
+            }
+            for (uint32_t i = 0; !s && i < kSeenPerSlot; ++i) {
+                if (!seen[i].count) { s = &seen[i]; break; }
+            }
+            if (s) {
+                if (!s->count || mhz < s->minMHz) s->minMHz = mhz;
+                if (mhz > s->maxMHz) s->maxMHz = mhz;
+                s->mpidr = mpidr;
+                ++s->count;
+            }
+            IODelay(2000);   // stay runnable so the other threads keep the other cores
         }
     }
     __atomic_add_fetch(&gDone, 1, __ATOMIC_RELAXED);
+}
+
+// Starts the eight samplers, logs every core they saw and leaves the table in the boot record.
+void runMeasurements(const char *when, uint32_t stage, int tries)
+{
+    IOLog("NativeCpuClock: timing %u threads (%s)\n", kThreads, when);
+    for (uint32_t slot = 0; slot < kSampleSlots; ++slot) {
+        for (uint32_t i = 0; i < kSeenPerSlot; ++i) gSamples[slot][i] = Sample{};
+    }
+    __atomic_store_n(&gDone, 0, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < kThreads; ++i) {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(sampleWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(i)), &thread) !=
+            KERN_SUCCESS) {
+            IOLog("NativeCpuClock: no measuring thread %u\n", i);
+            __atomic_add_fetch(&gDone, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        thread_deallocate(thread);
+    }
+    for (int wait = 0; wait < 120 && __atomic_load_n(&gDone, __ATOMIC_RELAXED) < kThreads; ++wait) IOSleep(50);
+    char text[464];
+    int used = snprintf(text, sizeof text, "%s cpu", when);
+    if (used < 0) used = 0;
+    if (used > int(sizeof text)) used = sizeof text;
+    for (uint32_t slot = 0; slot < kSampleSlots; ++slot) {
+        for (uint32_t i = 0; i < kSeenPerSlot; ++i) {
+            const Sample &s = gSamples[slot][i];
+            if (!s.count) continue;
+            IOLog("NativeCpuClock: cpu mpidr 0x%03x: %u-%u MHz (%u samples)\n", s.mpidr, s.minMHz, s.maxMHz, s.count);
+            if (used >= int(sizeof text)) continue;
+            used += snprintf(text + used, sizeof text - size_t(used), " %03x=%u", s.mpidr, s.minMHz);
+            if (used > int(sizeof text)) used = sizeof text;
+        }
+    }
+    bootRecord(stage, text, tries);
+}
+
+// Runs while the kernel is still coming up: the PLL/mux state the firmware left and a first per-core
+// timing, on the boot record. Read-only (SPMI belongs to NativeTouch, which has not probed yet).
+void earlyThread(void *, wait_result_t)
+{
+    IOSleep(3000);
+    char line[464];
+    if (describeClocks(line, sizeof line)) {
+        IOLog("NativeCpuClock: early %s\n", line);
+        bootRecord(kRecordClocksEarly, line, 24);
+    }
+    runMeasurements("early", kRecordCpuEarly, 24);
 }
 
 void readoutThread(void *, wait_result_t)
@@ -622,17 +713,11 @@ void readoutThread(void *, wait_result_t)
     } else {
         IOLog("NativeCpuClock: clocks left as found (nativecpufreq=0)\n");
     }
-    IOLog("NativeCpuClock: timing %u threads\n", kThreads);
-    for (uint32_t i = 0; i < kThreads; ++i) {
-        thread_t thread = nullptr;
-        if (kernel_thread_start(measureThread, nullptr, &thread) != KERN_SUCCESS) {
-            IOLog("NativeCpuClock: no measuring thread %u\n", i);
-            __atomic_add_fetch(&gDone, 1, __ATOMIC_RELAXED);
-            continue;
-        }
-        thread_deallocate(thread);
+    {
+        char line[464];
+        if (describeClocks(line, sizeof line)) bootRecord(kRecordClocksRaised, line, 1);
     }
-    for (int wait = 0; wait < 100 && __atomic_load_n(&gDone, __ATOMIC_RELAXED) < kThreads; ++wait) IOSleep(50);
+    runMeasurements("late", kRecordCpuLate, 1);
     IOLog("NativeCpuClock: done\n");
     Window tsens, qfprom;
     if (!tsens.open(kTsens, 0x2000) || !qfprom.open(kQfprom, 0x1000)) {
@@ -676,13 +761,15 @@ public:
             IOLog("NativeCpuClock: readout disabled (nativecpuclock=0)\n");
             return true;
         }
+        thread_t early = nullptr;
+        if (kernel_thread_start(earlyThread, nullptr, &early) == KERN_SUCCESS) thread_deallocate(early);
         thread_t thread = nullptr;
         if (kernel_thread_start(readoutThread, nullptr, &thread) != KERN_SUCCESS) {
             IOLog("NativeCpuClock: no readout thread\n");
             return true;
         }
         thread_deallocate(thread);
-        IOLog("NativeCpuClock: readout in 60 s\n");
+        IOLog("NativeCpuClock: early readout in 3 s, full readout in 60 s\n");
         return true;
     }
 };
