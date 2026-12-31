@@ -19,6 +19,12 @@
 3. `cmdline-v32.txt`：去掉 `-v`（内核全程 fb console 打印）、`procmon=10 procmon_tasks=0`
    （每 10 秒遍历所有任务/线程）、`nativesample=launchd`（栈采样）。NATLOG 由 console ring 落盘，
    与 `-v` 无关，诊断能力不变。`lumiafb_hz` 保持 30。
+4. `cmdline-v32.txt` 加 `nativegpu=0`：`NativeAdreno430::start()` 默认 `nativegpu=1`，起一个线程
+   先 `IOSleep(10 s)`，然后无条件 bring-up（不看 `suzurangl`）：三次 `checkpoint()` 各睡 2.5 s、
+   写 `RBBM_POWER_CNTL_IP`、加载 PM4/PFP 微码、`CP_MEM_WRITE` 自检再等最多 2 s。v29 因为 GPU
+   没上电，`poweredByLoader()` 直接返回 false，这条路是空转；v31 上电后它第一次真正执行，
+   一旦 GPU 不响应就可能把总线拖住——这最符合 v31「30 分钟进不了系统」。GPU 路线暂停期间
+   `nativegpu=0` 没有代价。
 
 ## 量化预期
 
