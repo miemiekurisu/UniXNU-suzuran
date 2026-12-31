@@ -1,0 +1,42 @@
+ld: warning: static initializer '_loaded' found in '/private/var/folders/kl/lhh6k5f533nfshpqxfwsbm7r0000gn/T/inject-93777c.o'. Use -no_inits to make this an error.  Use -no_warn_inits to suppress warning
+mesa-25.0.7/src/freedreno/drm/freedreno_pipe.c: fd_pipe_wait_timeout asks the kernel even when its own fence has passed
+::warning::You are using macOS on Intel x86_64.%0AWe do not provide support for this platform (as-of September 2026, announced August 2025).%0A%0AApple have dropped Intel x86_64 support in macOS Golden Gate (27).%0AGitHub Actions are dropping macOS Intel x86_64 runners in 2027.%0AHomebrew is a non-profit project run entirely by volunteers, not employees.%0AIf the biggest companies in the world cannot support macOS Intel x86_64%0Aany longer, sadly neither can we.%0A%0AHomebrew no longer builds bottles for this configuration.%0AConsider MacPorts, which provides binary packages for this macOS version:%0A  https://www.macports.org
+
+[32m==>[0m [1mDownloading bottle manifests[0m
+✔︎ Bottle Manifest bison (3.8.2)
+[32m==>[0m [1mFetching downloads for: [32mbison[39m[0m
+✔︎ Bottle bison (3.8.2)
+[34m==>[0m [1mPouring bison--3.8.2.sonoma.bottle.tar.gz[0m
+🍺  /usr/local/Cellar/bison/3.8.2: 99 files, 3.9MB
+
+This is a Tier 3 configuration:
+  [4mhttps://docs.brew.sh/Support-Tiers#tier-3[24m
+Please do not file Homebrew issues for problems specific to Tier 3.
+Ask the community on Homebrew Discussions:
+  [4mhttps://github.com/orgs/Homebrew/discussions[24m
+
+[notice] A new release of pip is available: 26.2.1 -> 26.3.1
+[notice] To update, run: /Users/runner/work/_temp/mesa/venv/bin/python3.14 -m pip install --upgrade pip
+-rwxr-xr-x  1 runner  staff  14828344 Dec 31 19:02 /Users/runner/work/_temp/userland/libOSMesa.8.dylib
+mkeagl.py: 409 entries: 356 passed on, 30 by hand, 23 without a function in the library
+eagl:     1296 gl functions exported by libOSMesa
+Identifier=gputest-5555494434e98a4143a23913bdbbff9dab9b182b
+Hash type=sha256 size=32
+CDHash=6d99d1acc03bf21e1eeac937fea2d9db783ba33f
+Identifier=libsuzuran.inject
+Hash type=sha256 size=32
+CDHash=6b541be41b4af8ad998479920591810e23b02c34
+Identifier=libOSMesa.8
+Hash type=sha256 size=32
+CDHash=acd6c8c8f3afa0349042e1476f93438a812752af
+Identifier=gltri-555549447b59e40a4c6e3b2d81cefa90addaf033
+Hash type=sha256 size=32
+CDHash=900db86bd4cf70f8252c5e1a5da663f33e1de172
+Identifier=libsuzuran.gl
+Hash type=sha256 size=32
+CDHash=622ae6c05c8b702932044b50831b30c3f786169c
+3c2c2c027dc608d7972eeb128ea22aaa783a2e23b3b6ef76a8b1a3f40bc98de6  gputest
+9eba521e68e3967db6a5438385649e1a013126bdb4f7fe04a97b68eec7783fa7  libsuzuran.inject.dylib
+c15d336fb003c3c23a6c0ad2d43363ba1168471adab1c28e96137ad908ba8d8e  libOSMesa.8.dylib
+c39a8f1412fe10b56ea820adf32d7fbe3065be7a46d07032a00a80cfb293cfee  gltri
+1159dc683ba31ab91670c381b1e59f87e19bc9e3ac4e127063cad77c031a855e  libsuzuran.gl.dylib
