@@ -1090,7 +1090,7 @@ static int pll_on(u64 pll, u32 l, u32 postdiv, u32 cfg, u32 tlo, u32 thi)
 
 static int early_clock_raise(void)
 {
-    if (bootarg_is("nativeearlyclk", '0')) return 100;
+    if (bootarg_is("nativeearlyclk", '0')) return 100;   /* 0: change nothing; 2: A57 only (below) */
     u32 s8 = 0, s2 = 0, s11 = 0;
     if (rail_read(PM_S8, &s8) || rail_read(PM_S2, &s2)) return 1;        /* no SPMI: change nothing */
     if (rail_mv(s2) < 1000) return 2;                                    /* MX below 1 V */
@@ -1104,6 +1104,7 @@ static int early_clock_raise(void)
             } else rc = 3;
         } else rc = 4;
     } else rc = 5;
+    if (bootarg_is("nativeearlyclk", '2')) return rc;    /* A57 only */
     if (R32(C0_PLL + PLL_A + PLL_MODE) & 5) return 6;
     const u32 mux = R32(C0_MUX + MUX_OFF);
     if (((mux >> 1) & 3) != 2 || ((mux >> 3) & 3) != 0 || R32(C0_PLL + PLL_L) != 80) return 7;

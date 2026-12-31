@@ -695,9 +695,9 @@ void earlyThread(void *, wait_result_t)
     char line[464];
     if (describeClocks(line, sizeof line)) {
         IOLog("NativeCpuClock: early %s\n", line);
-        bootRecord(kRecordClocksEarly, line, 24);
+        bootRecord(kRecordClocksEarly, line, 60);   // the storage stack can take 30 s to come up
     }
-    runMeasurements("early", kRecordCpuEarly, 24);
+    runMeasurements("early", kRecordCpuEarly, 60);
 }
 
 void readoutThread(void *, wait_result_t)
