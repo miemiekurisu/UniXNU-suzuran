@@ -924,9 +924,9 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
         char line[480];
         snprintf(line, sizeof line,
-                 "t=%llu ms io=%llu MB (+%llu) r=%llu w=%llu | bus %u-bit %u Hz ddr %u dma %u | "
+                 "n=%u t=%llu ms io=%llu MB (+%llu) r=%llu w=%llu | bus %u-bit %u Hz ddr %u dma %u | "
                  "cs4k %llu MB blobs %llu hit %llu pages %lu read %llu ms hash %llu ms gated %u",
-                 static_cast<unsigned long long>(ns / 1000000),
+                 sample + 1, static_cast<unsigned long long>(ns / 1000000),
                  static_cast<unsigned long long>(bytes >> 20),
                  static_cast<unsigned long long>((bytes - lastBytes) >> 20),
                  static_cast<unsigned long long>(reads),
@@ -940,7 +940,9 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
                  &cs_native4k_read_ticks ? static_cast<unsigned long long>(cs_native4k_read_ticks / 19200) : 0ULL,
                  &cs_native4k_hash_ticks ? static_cast<unsigned long long>(cs_native4k_hash_ticks / 19200) : 0ULL,
                  gated);
-        if (!driver->appendBootRecord(kRecordTimeline, line)) break;
+        // A failed write is no reason to stop watching: the next period may land, and a boot that
+        // cannot write its own record is itself worth seeing continue.
+        driver->appendBootRecord(kRecordTimeline, line);
         gated = 0;
         lastBytes = bytes;
     }

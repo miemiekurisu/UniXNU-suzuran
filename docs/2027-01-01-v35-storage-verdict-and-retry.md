@@ -64,13 +64,15 @@ in total), and each line now carries:
   stall before it;
 - `gated` -- how many periods the storage gate was held by another thread. The sampler tries the lock
   (`IOLockTryLock`) and counts instead of blocking, so a transfer that never returns shows up as a
-  growing `gated` rather than as silence.
+  growing `gated` rather than as silence;
+- `n` -- the sample number, paired with `t` so the time base itself can be checked. A record write
+  that fails no longer ends the loop: the next period is still worth seeing.
 
 ## 6. Image
 
 - `suzuran/loader-xnu-full33-sumire-v35.img` sha256
-  `aa5e8a84fde341a21d8232bed2bdfc2695e2e1444e97402649e8201909abbca8`
-- kernel.macho `1dda2fa765042c9d81281ea82388f7450c815a324c62edddec3291664277e5f1` (56,672,256 B)
+  `e785801784304a427e7dc224fc8f2cc3dbfc21ffd0d88850878c52cd00166f03`
+- kernel.macho `f1666a166f4c0a35ac3d3c4a978b707b0efd21e0467936f5ffb48bbf0bf46c04` (56,672,256 B)
 - cmdline: v34's (`nativea53=0 nativegpu=0`), so any change against v34 is the storage driver's.
 
 Boot it with `fastboot boot`; the record is read back from userdata with
