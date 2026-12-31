@@ -10,3 +10,8 @@ out/
 *.log
 status.txt
 __pycache__/
+
+# sumire local build artifacts (regenerable from loader sources + k-ci.macho)
+suzuran/loader-xnu-*.img
+suzuran/loader/k-ci.macho
+suzuran/loader/xnu-payload-*.bin

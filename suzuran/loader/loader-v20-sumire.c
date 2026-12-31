@@ -388,12 +388,9 @@ static int pll_wait(u32 bit){
     for (int i = 0; i < 2000; i++){ if (R32(DSI0_PLL+0x150) & bit) return 1; udelay(50); }   /* RESET_SM, ~100 ms */
     return 0;
 }
-/* F1 (device-gated): suzuran VCO 821.52 MHz (dec_start 21, frac 412876). sumire 1080p needs
- * VCO ~1794.08 MHz (pclk 1152*2163*60, *24bpp/4lanes, *2): dec_start 46, frac ~755780. The
- * 0x100/0x104/0x108 encoding + lock-compare + post-dividers must be re-derived and verified on
- * hardware (codes 15/18 = no lock). PREFERRED: Strategy B -- skip cold PLL and reuse the S1
- * continuous-splash panel (proven by ios-sumire OP2Framebuffer on this exact E6683, cont_splash
- * @0x03401000). Values below are unchanged suzuran 821.52 MHz until the first boot decides A vs B. */
+/* F1: sumire VCO 1794.07872 MHz = 12 * pclk (pclk = 1152*2163*60). dec_start 46, frac 755813,
+ * lock compare 9567, from mdss-dsi-20nm-pll-util.c. suzuran 821.52 MHz decodes byte-identically
+ * to the previous values, so the register encoding is verified against the vendor driver. */
 /* returns 0 locked, 15 no bit5, 18 no bit6 */
 static int pll_lock(void){
     pll_common_block_1(DSI1_PLL);
@@ -405,10 +402,10 @@ static int pll_lock(void){
     P(0x110,0x0a); P(0x13C,0x0f); P(0x08,0x00);
     /* loop bandwidth */
     P(0x24,0x03); P(0x34,0x3F); P(0x38,0x03); P(0x3C,0x1F); P(0x114,0x77);
-    /* VCO rate: dec_start 21, frac 412876, lock compare 4380 */
-    P(0x100,0xcc); P(0x104,0x99); P(0x108,0x59);
-    P(0xAC,0x95);  P(0x10C,0x02);
-    P(0x90,0x1c);  P(0x94,0x11); P(0x98,0x00);
+    /* VCO rate sumire: dec_start 46, frac 755813, lock compare 9567 */
+    P(0x100,0xE5); P(0x104,0x90); P(0x108,0x6E);   /* FRAC1/FRAC2/FRAC3 */
+    P(0xAC,0xAE);  P(0x10C,0x02);                   /* DEC_START1/DEC_START2 */
+    P(0x90,0x5F);  P(0x94,0x25); P(0x98,0x00);      /* PLLLOCK_CMP 9567 */
     P(0x9C,0x01);                                   /* PLLLOCK_CMP_EN */
     /* init lock: resetsm config + vco start */
     P(0x74,0x00); P(0xA8,0x00); P(0x4C,0x24); P(0x50,0x07);
@@ -501,35 +498,57 @@ static void gpio_set(u32 n, u32 v){ W32(GPIO_INOUT(n), v ? 2 : 0); }
 
 /* ---------- DSI command DMA ---------- */
 static u32 dmabuf[16] __attribute__((aligned(64)));
-static int dsi_dma(u32 hdr_word){
+static int dsi_dma_n(u32 hdr_word, u32 len){
     dmabuf[0] = hdr_word;
     __asm__ volatile("dsb sy");
     W32(DSI0+0x110, R32(DSI0+0x110) | 1);          /* clear CMD_DMA_DONE status */
     W32(DSI0+0x48, (u32)(u64)dmabuf);
-    W32(DSI0+0x4c, 4);
+    W32(DSI0+0x4c, len);
     W32(DSI0+0x90, 1);                              /* trigger */
     for (int i = 0; i < 20000; i++){ if (R32(DSI0+0x110) & 1){ W32(DSI0+0x110, R32(DSI0+0x110) | 1); return 0; } udelay(1); }
     return 1;
 }
 #define HDR_LAST  (1u<<31)
-static int dcs1(u32 cmd, u32 p){ return dsi_dma(HDR_LAST | (0x15u<<16) | ((p & 0xff)<<8) | (cmd & 0xff)); }
-static int dcs0(u32 cmd){ return dsi_dma(HDR_LAST | (0x05u<<16) | (cmd & 0xff)); }
-/* F2 (device-gated): this is the suzuran init. The sumire vendor init (dsi-panel-sumire.dtsi
- * somc,mdss-dsi-init-command) is:
- *   FF 10 ; (01) ; FB 01 ; BB 10 ; 35 00 ; 44 03 00 ; 3B 03 08 08 ; FF E0 ; B5 86 ; B6 77 ;
- *   B8 AD ; FB 01 ; FF 24 ; FB 01 ; 92 8E ; FF 10 ; FB 01 ; 29
- * 44/3B are multi-parameter -> need a long-DCS variant of dsi_dma(), or distil to the 2-byte set.
- * Moot under Strategy B (S1 splash already initialised the panel). Left as suzuran until first boot. */
-static const u8 initcmds[13][2] = {
-    {0xBA,0x01},{0xC2,0x08},{0xFB,0x01},{0xFF,0x05},{0x02,0x8E},{0xFB,0x01},{0xFF,0xEE},
-    {0x12,0x50},{0x13,0x02},{0x6A,0x60},{0xFB,0x01},{0xFF,0x00},{0x35,0x00} };
+#define HDR_LONG  (1u<<30)
+static int dcs1(u32 cmd, u32 p){ return dsi_dma_n(HDR_LAST | (0x15u<<16) | ((p & 0xff)<<8) | (cmd & 0xff), 4); }
+static int dcs0(u32 cmd){ return dsi_dma_n(HDR_LAST | (0x05u<<16) | (cmd & 0xff), 4); }
+/* long write: header WC includes the DCS command byte; payload = cmd + params padded to 4B */
+static int dcs_long(u32 dtype, u32 cmd, const u8 *p, int n){
+    u32 wc = (u32)n + 1, pad = (wc + 3) & ~3u;
+    u8 *b = (u8 *)dmabuf;
+    b[4] = (u8)cmd;
+    for (int i = 0; i < n; i++) b[5+i] = p[i];
+    for (u32 i = wc; i < pad; i++) b[4+i] = 0xFF;
+    return dsi_dma_n(HDR_LAST | HDR_LONG | ((dtype & 0x3f)<<16) | (wc & 0xffff), 4 + pad);
+}
+/* F2: sumire JDI Novatek ("7") init, verbatim somc,mdss-dsi-init-command from
+ * dsi-panel-sumire.dtsi, then on-command 0x11. dtype: 0x23 generic long write,
+ * 0x39 DCS long write, 0x15 short write 1 param, 0x05 short write 0 param. */
+struct panel_cmd { u8 dtype, cmd, n, wait_ms; u8 p[4]; };
+static const struct panel_cmd initcmds[] = {
+    {0x23, 0xFF, 1, 0, {0x10}}, {0x05, 0x01, 0, 20, {0}},
+    {0x23, 0xFB, 1, 0, {0x01}}, {0x15, 0xBB, 1, 0, {0x10}},
+    {0x15, 0x35, 1, 0, {0x00}}, {0x39, 0x44, 2, 0, {0x03, 0x00}},
+    {0x39, 0x3B, 3, 0, {0x03, 0x08, 0x08}}, {0x23, 0xFF, 1, 0, {0xE0}},
+    {0x23, 0xB5, 1, 0, {0x86}}, {0x23, 0xB6, 1, 0, {0x77}},
+    {0x23, 0xB8, 1, 0, {0xAD}}, {0x23, 0xFB, 1, 0, {0x01}},
+    {0x23, 0xFF, 1, 0, {0x24}}, {0x23, 0xFB, 1, 0, {0x01}},
+    {0x23, 0x92, 1, 0, {0x8E}}, {0x23, 0xFF, 1, 0, {0x10}},
+    {0x23, 0xFB, 1, 1, {0x01}}, {0x05, 0x29, 0, 0, {0}},
+    {0x05, 0x11, 0, 100, {0}},
+};
+static int send_panel_cmd(const struct panel_cmd *c){
+    if (c->dtype == 0x05) return dcs0(c->cmd);
+    if (c->dtype == 0x15) return dcs1(c->cmd, c->p[0]);
+    return dcs_long(c->dtype, c->cmd, c->p, c->n);
+}
 
 static void dsi_host_init(void){
     W32(DSI0+0x40, 0x8);                 /* cmd mode: dst format RGB888 */
     W32(DSI0+0x44, 0x13c2c);             /* insert DCS, wr_mem_start 0x2c, continue 0x3c */
     W32(DSI0+0x84, 0x80000004);          /* trigger: te_sel, dma sw trigger */
     W32(DSI0+0xb0, 0);                   /* lane swap */
-    W32(DSI0+0xc4, 0xf28);               /* t_clk_post / t_clk_pre */
+    W32(DSI0+0xc4, 0x212B);              /* t_clk_post 0x21 / t_clk_pre 0x2B (sumire) */
     W32(DSI0+0xcc, 1);                   /* tx EOT append */
     W32(DSI0+0x10c, 0x03f03fc0);         /* err int mask */
     W32(DSI0+0x110, 0);                  /* no interrupts, we poll */
@@ -537,7 +556,7 @@ static void dsi_host_init(void){
     W32(DSI0+0x58, 0x08710039); W32(DSI0+0x60, 0x08710039);
     W32(DSI0+0x5c, 0x050002d0); W32(DSI0+0x64, 0x050002d0);
     W32(DSI0+0x3c, (1u<<28) | (1u<<26)); /* DMA: embedded, LP */
-    W32(DSI0+0x04, 0x135);               /* enable, cmd mode, lanes 0/1, clk lane */
+    W32(DSI0+0x04, 0x1F5);               /* enable, cmd mode, lanes 0-3, clk lane (sumire 4-lane) */
     udelay(100);
 }
 
@@ -584,14 +603,14 @@ static const u32 rgb1_regs[][2] = {
     {0x48,0x87},{0x4c,0x707},{0x50,0x78},{0x54,0xf0},{0x58,0x168},{0xd0,0x8400},{0xe0,0x8400} };
 static u32 pat(u32 x, u32 y){
     static const u32 bars[8] = { 0xFFFFFFFF,0xFFFFFF00,0xFF00FFFF,0xFF00FF00,0xFFFF00FF,0xFFFF0000,0xFF0000FF,0xFF000000 };
-    if (x < 4 || x >= 716 || y < 4 || y >= 1276) return 0xFFFFFFFF;
+    if (x < 4 || x >= 1076 || y < 4 || y >= 1916) return 0xFFFFFFFF;
     if (x >= 16 && x < 80 && y >= 16 && y < 80) return 0xFFFF0000;
-    if (y < 640) return bars[(x * 8) / 720];
+    if (y < 960) return bars[(x * 8) / 1080];
     return ((x % 80) < 2 || (y % 80) < 2) ? 0xFFFFFFFF : 0xFF202060;
 }
 static void draw_row(u32 y, int bar){
     volatile u32 *row = (volatile u32 *)(FB + (u64)y*STRIDE);
-    for (u32 x = 0; x < FBW; x++) row[x] = (bar && x >= 4 && x < 716) ? 0xFFFFFF00 : pat(x, y);
+    for (u32 x = 0; x < FBW; x++) row[x] = (bar && x >= 4 && x < 1076) ? 0xFFFFFF00 : pat(x, y);
 }
 static void draw_pattern(void){
     for (u32 y = 0; y < 1920; y++) draw_row(y, 0);
@@ -670,11 +689,11 @@ static void display_init(void){
     /* sumire panel reset: somc,pw-on-rst-seq <0 20>,<1 15> (dsi-panel-sumire.dtsi) */
     gpio_set(78, 0); udelay(20000);
     gpio_set(78, 1); udelay(15000);
-    /* panel init (LP mode) */
-    for (int i = 0; i < 13; i++){ if (dcs1(initcmds[i][0], initcmds[i][1])) report(i ? 18 : 15); }
-    if (dcs0(0x11)) report(18);          /* sleep out */
-    udelay(100000);
-    if (dcs0(0x29)) report(18);          /* display on (panel shows its RAM, not yet written) */
+    /* panel init (LP mode), vendor order: init ends with 29, on-command 11 comes last */
+    for (u32 i = 0; i < sizeof(initcmds)/sizeof(initcmds[0]); i++){
+        if (send_panel_cmd(&initcmds[i])) report(i ? 18 : 15);
+        if (initcmds[i].wait_ms) udelay((u32)initcmds[i].wait_ms * 1000);
+    }
     udelay(40000);
     mdp_setup();
     W32(PP0 + 0x30, (1u<<31) | 1);       /* autorefresh every vsync, set BEFORE the single start */
@@ -692,7 +711,7 @@ static void fb_fill(u32 x0, u32 y0, u32 w, u32 h, u32 c){
 }
 static void fb_clear(u32 c){ fb_fill(0, 0, FBW, 1920, c); __asm__ volatile("dsb sy"); }
 static void fail(int code){
-    fb_fill(0, 0, 720, 120, 0xFFE00000);
+    fb_fill(0, 0, 1080, 120, 0xFFE00000);
     for (int k = 0; k < code; k++) fb_fill(20 + k*60, 160, 40, 40, 0xFFFFFFFF);
     __asm__ volatile("dsb sy");
     report(60);
@@ -1099,8 +1118,8 @@ void cmain(u64 dtb){
     *(volatile u64 *)(args + 0x28) = FB;             /* Video: base */
     *(volatile u64 *)(args + 0x30) = 1;              /*        display */
     *(volatile u64 *)(args + 0x38) = STRIDE;         /*        row bytes */
-    *(volatile u64 *)(args + 0x40) = 720;            /*        width */
-    *(volatile u64 *)(args + 0x48) = 1280;           /*        height */
+    *(volatile u64 *)(args + 0x40) = 1080;           /*        width */
+    *(volatile u64 *)(args + 0x48) = 1920;           /*        height */
     *(volatile u64 *)(args + 0x50) = 32;             /*        depth */
     *(volatile u64 *)(args + 0x60) = base + (tree - WIN_BASE);   /* DeviceTree (kernel VA) */
     *(volatile u32 *)(args + 0x68) = (u32)dsz;       /* DeviceTreeLength */
@@ -1109,8 +1128,8 @@ void cmain(u64 dtb){
     *(volatile u64 *)(args + 0x478) = win_size;      /* MemorySizeActual */
 
     display_init();                                                    /* panel scans out from inside the window */
-    fb_fill(0, 0, 720, 24, 0xFFFFFFFF);  __asm__ volatile("dsb sy");   /* white bar: loader alive */
-    fb_fill(0, 0, 720, 24, 0xFF00FF00);  __asm__ volatile("dsb sy");   /* green bar: handing over */
+    fb_fill(0, 0, 1080, 24, 0xFFFFFFFF); __asm__ volatile("dsb sy");   /* white bar: loader alive */
+    fb_fill(0, 0, 1080, 24, 0xFF00FF00); __asm__ volatile("dsb sy");   /* green bar: handing over */
     ldo_on(20, 2950000);                 /* eMMC VCC */
     rpm_send(0, RPM_LDOA, 20, KEY_MA, 800); /* high-power mode for writes (Linux: vdd-current-level 800 mA) */
     touch_power();
