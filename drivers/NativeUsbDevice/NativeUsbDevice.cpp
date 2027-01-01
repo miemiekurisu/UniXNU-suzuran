@@ -40,6 +40,10 @@ extern "C" int native_display_mdss_write(uint32_t offset, uint32_t value) __attr
 extern "C" int native_display_mdp_settings(uint32_t aosp) __attribute__((weak));
 extern "C" int native_display_set_scale(int32_t mode) __attribute__((weak));
 extern "C" void native_display_dump_pipe(void) __attribute__((weak));
+// NativeBattery owns the SMB2 charger through the SPMI channel; absent when it did not load.
+extern "C" void native_battery_charger_dump(void) __attribute__((weak));
+extern "C" int native_battery_set_input_limit(uint32_t mA) __attribute__((weak));
+extern "C" int native_battery_set_fast_charge(uint32_t mA) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -589,7 +593,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -664,6 +668,30 @@ void NativeUsbDevice::handleCommand(char *line)
             reply("@@ mdpset: NativeDisplay is not loaded\r\n");
         } else {
             reply("@@ mdpset %u -> %d\r\n", aosp, native_display_mdp_settings(aosp));
+        }
+    } else if (strcmp(command, "chg") == 0) {
+        char *a = nextToken(&cursor);
+        if (a == nullptr) {
+            if (native_battery_charger_dump != nullptr) native_battery_charger_dump();
+            else reply("@@ chg: NativeBattery is not loaded\r\n");
+        } else if (strcmp(a, "fcc") == 0) {
+            uint32_t ma = 0;
+            if (!parseHex(nextToken(&cursor), &ma)) {
+                reply("@@ chg fcc: usage: @@chg fcc <mA, hex>\r\n");
+            } else if (native_battery_set_fast_charge == nullptr) {
+                reply("@@ chg: NativeBattery is not loaded\r\n");
+            } else {
+                reply("@@ chg fcc %u -> %d mA\r\n", ma, native_battery_set_fast_charge(ma));
+            }
+        } else {
+            uint32_t ma = 0;
+            if (!parseHex(a, &ma)) {
+                reply("@@ chg: usage: @@chg [<input mA, hex>|fcc <mA>]\r\n");
+            } else if (native_battery_set_input_limit == nullptr) {
+                reply("@@ chg: NativeBattery is not loaded\r\n");
+            } else {
+                reply("@@ chg input %u -> %d mA\r\n", ma, native_battery_set_input_limit(ma));
+            }
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;
