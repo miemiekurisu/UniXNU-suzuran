@@ -488,6 +488,39 @@ AppleCLCD::probeFlip()
 	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT),
 	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
 	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fLatchUS);
+	/*
+	 * The loader writes 216 vsync clocks per line ((1<<19)|0xd8), which is 60 Hz for a 28 MHz vsync
+	 * clock; the MDP vsync clock on this SoC is the 19.2 MHz XO, so 216 paces the internal autorefresh
+	 * at 41 Hz and the panel never runs at its 60 Hz. Rather than trust either number, sample PP0's
+	 * line counter for 2 ms while the loader's value is running: lines/s * clocks/line is the real
+	 * vsync clock, and vsync_clock / (2163 * 60) is the value this panel wants. lumiafb_ppfix=1
+	 * rewrites only the low 16 bits (the counter stays on its internal source) and logs both numbers.
+	 */
+	uint32_t ppfix = 0;
+	PE_parse_boot_argn("lumiafb_ppfix", &ppfix, sizeof(ppfix));
+	if (ppfix) {
+		uint32_t sync = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC);
+		uint32_t line0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		uint64_t began = mach_absolute_time();
+		IODelay(2000);
+		uint32_t line1 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		uint32_t vclks = sync & 0xffffu;
+		uint32_t lines = line1 >= line0 ? line1 - line0 : 0;
+		uint32_t want = (vclks != 0 && lines != 0 && ns != 0)
+		    ? (uint32_t)((uint64_t)lines * vclks * 1000000000ull / (ns * 2163ull * 60ull)) : 0;
+		if (want >= 32 && want <= 4095 && want != vclks) {
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC,
+			    (sync & 0xffff0000u) | want);
+			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us: %u -> %u clks/line (sync 0x%08x)\n",
+			    lines, ns / 1000, vclks, want,
+			    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC));
+		} else {
+			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us: %u clks/line kept (want %u)\n",
+			    lines, ns / 1000, vclks, want);
+		}
+	}
 }
 
 void
