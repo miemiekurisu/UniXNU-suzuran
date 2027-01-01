@@ -579,20 +579,36 @@ bool probeTouch(F12Layout &layout)
     }
     checkpoint("reading touch supplies over SPMI");
     logSupply("L22 (touch vdd 3.0 V)", 0x5500);
+#if NATIVE_TARGET_SUZURAN
+    logSupply("S4 (touch vio 1.8 V)", 0x1700);
+#else
     logSupply("LVS1 (touch i2c 1.8 V)", 0x8000);
+#endif
     logPin("sda", kSda);
     logPin("scl", kScl);
     logPin("reset", kReset);
     logPin("irq", kIrq);
+#if NATIVE_TARGET_SUZURAN
+    checkpoint("checking the BLSP1 / QUP6 clocks");
+#else
     checkpoint("checking the BLSP1 / QUP1 clocks");
+#endif
     if (!clocksOn()) return false;
     pinsForBus();
     logPin("sda", kSda);
     logPin("scl", kScl);
     logPin("reset", kReset);
+#if NATIVE_TARGET_SUZURAN
+    checkpoint("first QUP6 register access");
+#else
     checkpoint("first QUP1 register access");
+#endif
     if (!qupInit()) return false;
+#if NATIVE_TARGET_SUZURAN
+    checkpoint("reading the RMI4 page description table at 0x2c");
+#else
     checkpoint("reading the RMI4 page description table at 0x4b");
+#endif
     probeRmi4();
     logPin("irq", kIrq);
     IOLog("NativeTouch: probe done\n");

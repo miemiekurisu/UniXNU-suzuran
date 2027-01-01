@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// The battery for iOS on the Lumia 950 XL: an IOPMPowerSource, which powerd matches and reads
+// The battery for iOS on the Xperia Z5 (E6683): an IOPMPowerSource, which powerd matches and reads
 // (CurrentCapacity, IsCharging, ExternalConnected, ...) for the status bar and Settings > Battery.
 //
 // The values come from the PMI8994 (SID 2) over NativeTouch's SPMI channel (native_spmi_read),
@@ -11,8 +11,10 @@
 //   - the input current limit (USB_CHGPTH IL_CFG) for the log.
 // Charging itself needs nothing from iOS: the charger keeps the firmware's setup (boot 14,
 // 2026-10-31: 1500 mA input limit in high-current mode, fast charge then taper to full).
-// The battery is the BV-T4D, 3340 mAh (microsoft_bvt4d_3340mah.dtsi). Polled every 20 s; each
-// change is logged. Boot-arg nativebattery=0 leaves it unpublished.
+// The battery is the E6683 pack, 2900 mAh (Sony kitakami-sumire LG profile 1294-1251; the battery
+// data carries no capacity field, this is Sony's rating). The percentage is rounded up the way
+// Sony's somc_fg_ceil_capacity() does. Polled every 20 s; each change is logged. Boot-arg
+// nativebattery=0 leaves it unpublished.
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/thread.h>
@@ -23,7 +25,7 @@ namespace {
 
 constexpr uint8_t kPmi = 2;
 constexpr uint16_t kChgr = 0x1000, kUsbChgpth = 0x1300, kFgSoc = 0x4000;
-constexpr uint32_t kDesignMAh = 3340;
+constexpr uint32_t kDesignMAh = 2900;
 constexpr uint32_t kUsbCurrentMA[] = {300, 400, 450, 475, 500, 550, 600, 650, 700, 900, 950, 1000, 1100, 1200, 1400,
                                       1450, 1500, 1600, 1800, 1850, 1880, 1910, 1930, 1950, 1970, 2000, 2050, 2100,
                                       2300, 2400, 2500, 3000};
@@ -49,7 +51,7 @@ bool read(Reading &r)
     r.external = (usbRt & 4) != 0;
     r.state = (chgrSts >> 1) & 3;
     r.charging = r.external && r.state != 0;
-    r.percent = (soc * 100u + 127) / 255;
+    r.percent = (soc * 100u + 254u) / 255;   // ceil, as somc_fg_ceil_capacity()
     r.done = r.external && !r.charging && r.percent >= 99;
     r.limitMA = kUsbCurrentMA[ilCfg & 31];
     return true;
