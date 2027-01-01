@@ -50,7 +50,10 @@
  * Everything else is accepted and logged once.
  *
  * SwapEnd copies the enabled layers' surfaces into the panel memory (no
- * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
+ * scaling, CPU copy), in SwapEnd itself by default so the surface is sampled
+ * before backboardd redraws it (boot-arg lumiafb_sync=0 defers the copy to the
+ * next vsync tick). Vsync (notification type 5) is a timer (lumiafb_vsync,
+ * 30 Hz by default) that
  * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
  * enabled it, through the port they registered (IOConnectSetNotificationPort).
  *
@@ -161,6 +164,8 @@ public:
 	uint32_t      fBackFor;       /* ... of this screen surface: shown when that surface is swapped to */
 	uint64_t      fFlips;
 	IOLock       *fFlipLock;
+	IOLock       *fPresentLock;   /* one present at a time: SwapEnd's copy and the timer's */
+	bool          fSyncPresent;   /* present in SwapEnd (boot-arg lumiafb_sync, default 1) */
 
 	void probeFlip();
 	void flipTo(int which);
@@ -256,6 +261,7 @@ AppleCLCD::start(IOService *provider)
 		fFitY = (fHeight - fFitH) / 2;
 	}
 	fLock = IOLockAlloc();
+	fPresentLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = native_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, NATIVE_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
@@ -267,7 +273,7 @@ AppleCLCD::start(IOService *provider)
 		fSurface->gpuPanel = true;
 	}
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 		IOLog("NativeDisplay: setup failed\n");
 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 		OSSafeReleaseNULL(fWorkLoop);
@@ -290,6 +296,9 @@ AppleCLCD::start(IOService *provider)
 	uint32_t hz = 10;
 	PE_parse_boot_argn("lumiafb_hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= vsyncHz) ? 1 : vsyncHz / hz;
+	uint32_t sync = 1;
+	PE_parse_boot_argn("lumiafb_sync", &sync, sizeof(sync));
+	fSyncPresent = sync != 0;
 	fVsync->setTimeoutUS(fVsyncUS);
 	IOLog("NativeDisplay: vsync %u Hz, panel copy every %u vsync(s)\n", vsyncHz, fFlushTicks);
 
@@ -558,7 +567,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	IOLockUnlock(fb->fLock);
 	if (rec != NULL) {
+		IOLockLock(fb->fPresentLock);
 		fb->present(rec);
+		IOLockUnlock(fb->fPresentLock);
 		IOFreeData(rec, NATIVE_FB_SWAP_REC_SIZE);
 	}
 }
@@ -617,6 +628,18 @@ AppleCLCD::swap(const uint8_t *rec)
 			}
 		}
 		IOLockUnlock(fFlipLock);
+	}
+	if (fSyncPresent) {
+		/*
+		 * Present here, before backboardd draws the next frame into the same surface. The copy
+		 * used to wait for the next vsync tick, up to 33 ms, and backboardd was by then partway
+		 * through the next frame: sampling that surface showed the old frame above the draw
+		 * frontier and half-drawn or garbage rows below it - the flicker along the lower screen.
+		 */
+		IOLockLock(fPresentLock);
+		present(rec);
+		IOLockUnlock(fPresentLock);
+		return;
 	}
 	IOLockLock(fLock);
 	memcpy(fPending, rec, NATIVE_FB_SWAP_REC_SIZE);
