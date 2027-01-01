@@ -156,6 +156,8 @@ public:
 	/* page flip (see probeFlip): the MDSS source pipe the bootloader left scanning the panel out */
 	IOMemoryMap  *fMdssMap;
 	volatile uint8_t *fMdss;
+	IOMemoryMap  *fMmssMap;       /* MMSS clock controller, for lumiafbmdpclk */
+	volatile uint8_t *fMmss;
 	uint32_t      fPipeOff, fCtlOff, fFlushBits;
 	bool          fFlip;          /* the pipe was found: the GPU's frames are flipped to, not copied */
 	NativeSurface *fPanel[2];     /* [0] the bootloader's panel memory (fSurface), [1] a second, in the GPU's pool */
@@ -371,6 +373,9 @@ static const struct {
 #define NATIVE_PP_AUTOREFRESH_CONFIG 0x30
 #define NATIVE_CTL_LAYER0       0x00
 #define NATIVE_CTL_FLUSH        0x18
+#define NATIVE_MMSS_BASE        0xfd8c0000
+#define NATIVE_MMSS_SIZE        0x10000
+#define NATIVE_MDP_CMD_RCGR     0x2040   /* clock-mmss-8994.c: MDP_CMD_RCGR, CFG at +4 */
 
 static inline uint32_t
 native_mdss_read(volatile uint8_t *base, uint32_t off)
@@ -520,6 +525,78 @@ AppleCLCD::probeFlip()
 	 * rd and wrcount; 3: also height 2163 for the internal-vsync counter.  A running tear check may
 	 * take the new window on the next frame, so read back and log what stuck.
 	 */
+	/*
+	 * lumiafbtelock: this panel is a command-mode panel that drives its TE pin
+	 * (dsi-panel-sumire.dtsi sets qcom,mdss-dsi-te-using-te-pin), and for that case
+	 * mdss_mdp_intf_cmd.c:mdss_mdp_cmd_tearcheck_cfg() sets BIT(20) beside BIT(19) in
+	 * PP_SYNC_CONFIG_VSYNC, which makes the tear-check line counter reset on the panel's TE pulse
+	 * instead of free-running off the internal 19.2 MHz source. The same parser
+	 * (mdss_dsi_panel.c:mdss_panel_parse_te_params) then leaves SYNC_CONFIG_HEIGHT at its default
+	 * 0xfff0, because TE - not the counter's own wrap - marks the frame. Loader v34 writes
+	 * 0x00080094 and 2163. Default 0: the values can be tried from the host first with
+	 * '@@ppw 0x04 0x180094' and '@@ppw 0x08 0xfff0' (tools/phone/usb-cmd.py).
+	 */
+	uint32_t telock = 0;
+	PE_parse_boot_argn("lumiafbtelock", &telock, sizeof(telock));
+	if (telock) {
+		uint32_t sync = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC);
+		native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC, sync | (1u << 20));
+		native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT, 0xfff0);
+		IOLog("NativeDisplay: flip: telock: sync 0x%08x -> 0x%08x, height %u -> %u\n",
+			sync, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC),
+			ppHeight & 0xffffu,
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffffu);
+	}
+	/*
+	 * lumiafbmdpclk: the loader leaves MDP_CMD_RCGR at GPLL0 / 7 = 85.71 MHz, the lowest OPP in
+	 * ftbl_mdp_clk_src[] (clock-mmss-8994.c). A 1080x1920 pipe that PP autorefresh re-fetches on
+	 * every vsync needs 124 Mpx/s, more than an 85.71 MHz pipe can push at one pixel a clock, so
+	 * the frame is still being fetched when the next vsync arrives - the rows past the fetch
+	 * frontier are whatever the panel held. 171.43 MHz is GPLL0 / 3.5, the table's "LOW" corner
+	 * entry, and leaves about 38% headroom. Value: the raw CFG_RCGR contents when above 0x100,
+	 * otherwise the wanted rate from that table. Default 0: leave the loader's clock alone.
+	 */
+	uint32_t mdpclk = 0;
+	PE_parse_boot_argn("lumiafbmdpclk", &mdpclk, sizeof(mdpclk));
+	if (mdpclk != 0) {
+		uint32_t cfgval;
+		switch (mdpclk) {
+		case 120: cfgval = 0x509; break;        /* GPLL0 / 5 */
+		case 150: cfgval = 0x507; break;        /* GPLL0 / 4 */
+		case 171: cfgval = 0x506; break;        /* GPLL0 / 3.5 */
+		case 200: cfgval = 0x505; break;        /* GPLL0 / 3 */
+		default:  cfgval = mdpclk > 0x100 ? mdpclk : 0; break;
+		}
+		if (cfgval == 0) {
+			IOLog("NativeDisplay: flip: mdpclk: %u is not a rate in ftbl_mdp_clk_src\n", mdpclk);
+		} else {
+			IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
+				NATIVE_MMSS_SIZE, kIODirectionInOut);
+			fMmssMap = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
+			OSSafeReleaseNULL(mm);
+			if (fMmssMap == NULL) {
+				IOLog("NativeDisplay: flip: mdpclk: MMSS clock registers not mapped\n");
+			} else {
+				fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
+				uint32_t before = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
+				bool done = false;
+				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, cfgval);
+				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR,
+					native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) | 1u);
+				for (uint32_t i = 0; i < 1000; i++) {
+					if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
+						done = true;
+						break;
+					}
+					IODelay(1);
+				}
+				IOLog("NativeDisplay: flip: mdpclk: MDP_CMD_RCGR cfg 0x%x -> 0x%x, %s (cmd 0x%08x)\n",
+					before, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4),
+					done ? "updated" : "UPDATE DID NOT STICK",
+					native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR));
+			}
+		}
+	}
 	uint32_t pppos = 0;
 	PE_parse_boot_argn("lumiafb_pppos", &pppos, sizeof(pppos));
 	if (pppos) {
