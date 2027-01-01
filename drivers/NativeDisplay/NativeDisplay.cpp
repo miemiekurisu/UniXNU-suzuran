@@ -1308,7 +1308,16 @@ AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy
 	 * mixed into the packed layout, which the pipe could only read as garbage.
 	 */
 	if (fScaleMode != 0) {
+		/*
+		 * The copy below reads fScaleStride bytes from every surface row, so the surface itself
+		 * has to be at least the canvas: w/h are the layer's rectangle in the presented frame and
+		 * say nothing about how the surface is laid out. A surface narrower than the canvas would
+		 * have its rows read past into the next one (a sheared image, and the last row past the end
+		 * of the buffer); a bytesPerRow below fScaleStride does the same.
+		 */
 		if (!fScaleFrame || sx != 0 || sy != 0 || w < (int32_t)fScaleSrcW || h < (int32_t)fScaleSrcH ||
+		    (int32_t)s->width < (int32_t)fScaleSrcW || (int32_t)s->height < (int32_t)fScaleSrcH ||
+		    s->bytesPerRow < fScaleStride ||
 		    (s->bytesPerElement != 0 && s->bytesPerElement != 4) || s->elementWidth != 1 ||
 		    s->elementHeight != 1 || s->memory == NULL || src == 0 ||
 		    (uint64_t)s->offset + (uint64_t)fScaleSrcH * s->bytesPerRow > s->memory->getLength()) {

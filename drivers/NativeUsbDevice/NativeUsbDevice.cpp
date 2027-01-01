@@ -623,7 +623,7 @@ void NativeUsbDevice::handleCommand(char *line)
         } else if (strcmp(sub, "mode") == 0) {
             uint32_t mode = 0;
             if (!parseHex(nextToken(&cursor), &mode)) {
-                reply("@@ fb mode: usage: @@fb mode <bits: 1 int, 2 line, 4 addr, 8 time, 0 all>\r\n");
+                reply("@@ fb mode: usage: @@fb mode <bits: 1 int, 2 line, 4 addr, 8 time, 0x10 int back to start, 0 all>\r\n");
             } else if (native_display_set_latch == nullptr) {
                 reply("@@ fb: NativeDisplay is not loaded\r\n");
             } else {
