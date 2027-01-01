@@ -138,6 +138,16 @@ COMPONENTS = {
         "sources": ["drivers/NativeBattery/NativeBattery.cpp"],
         "out": "native-battery",
     },
+    "NativeUsbDevice": {
+        # The DWC3 device controller in device mode: event ring, EP0 and a CDC-ACM pair, so a
+        # host enumerates the phone (drivers/NativeUsbDevice); personality in zzv.
+        "sources": ["drivers/NativeUsbDevice/NativeUsbDevice.cpp",
+                    "drivers/NativeUsbDevice/UsbController.cpp",
+                    "drivers/NativeUsbDevice/Ep0Control.cpp",
+                    "drivers/NativeUsbDevice/UsbDescriptors.cpp"],
+        "out": "native-usb-device",
+        "include": ["drivers/NativeUsbDevice"],
+    },
     "NativeDisplay": {
         # IOSurface (IOCoreSurfaceRoot) + IOMobileFramebuffer (AppleCLCD) on the GOP framebuffer,
         # ported from ios-sweet (MIT); personalities in zzv.

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// The DWC3 device controller of the Sony Xperia Z5 Dual (E6683, sumire, MSM8994).
+//
+// The phone's own bootloader brought this controller up in device mode to serve fastboot,
+// and it is still in that mode when XNU starts (the cable that carried the boot image is
+// still attached). So v0 keeps what the firmware programmed and adds only what the device
+// role needs: an event ring, a core soft reset that leaves the mode alone, EP0 and the
+// control transfers a host uses to enumerate. Every register and sequence here is quoted
+// from repos/android_kernel_sony_msm8994 (drivers/usb/dwc3/{core.c,gadget.c,ep0.c},
+// drivers/usb/phy/phy-msm-hsusb.c); Dwc3Regs.h carries the per-constant citations.
+#ifndef NATIVE_USB_CONTROLLER_H
+#define NATIVE_USB_CONTROLLER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "Dwc3Regs.h"
+
+class IOBufferMemoryDescriptor;
+class IOMemoryMap;
+
+namespace usb {
+
+// One memory-mapped register window, the same recipe NativeCpuClock uses: a physical range
+// described as an IOMemoryDescriptor, mapped cache-inhibited, written through with a dsb.
+struct Window {
+    IOMemoryMap *map;
+    volatile uint8_t *base;
+
+    Window() : map(nullptr), base(nullptr) {}
+    bool open(uint64_t phys, uint64_t size);
+    void close();
+    bool valid() const { return base != nullptr; }
+    uint32_t read(uint32_t offset) const;
+    void write(uint32_t offset, uint32_t value);
+};
+
+// One event from the ring, decoded per core.h's dwc3_event_type / dwc3_event_devt /
+// dwc3_event_depevt bitfields (all little-endian, one 32-bit word of flags then three
+// payload words this driver does not use).
+struct Event {
+    bool device;            // is_devspec and type == DEV
+    uint32_t deviceEvent;   // when device: Disconnect, USBRst, ConnectDone, ...
+    uint8_t endpoint;       // when !device: physical endpoint number
+    uint8_t endpointEvent;  // XferComplete, XferNotReady, ...
+    uint8_t status;         // XferNotReady: CONTROL_DATA or CONTROL_STATUS
+};
+
+// Where a line goes besides IOLog. The console log only exists once the whole storage stack
+// is up, so everything this driver learns before that would be lost; the driver hands these
+// lines to NativeSdhci's boot-record ring, which survives a stop or a power cut.
+typedef void (*LineSink)(void *context, uint32_t stage, const char *line);
+
+class Controller {
+public:
+    // Boot-record stages this driver writes; tools/phone/parse-bootrec.py has the names.
+    enum Stage : uint32_t {
+        kStageWindow = 40,   // windows, PHY and core as the firmware left them
+        kStageCore = 41,     // what the soft reset and the device-mode setup came to
+        kStageEp0 = 42,      // EP0 armed, link state
+        kStageEnum = 43,     // one line per enumeration step
+    };
+
+    Controller();
+    ~Controller();
+
+    void setSink(LineSink sink, void *context)
+    {
+        sink_ = sink;
+        sinkContext_ = context;
+    }
+
+    // Maps the windows and logs the firmware's state, read-only: nothing is written here,
+    // so a controller that is already enumerating is never disturbed by a survey.
+    bool survey();
+    // Allocates the rings, resets the core, selects device mode and arms EP0. From here the
+    // host sees a device appear on the bus.
+    bool bringUp();
+    // Drains the event ring, returning how many events landed in `out`.
+    uint32_t poll(Event *out, uint32_t max);
+
+    uint32_t read(uint32_t offset) const { return core_.read(offset); }
+    void write(uint32_t offset, uint32_t value) { core_.write(offset, value); }
+
+    // gadget.c: dwc3_send_gadget_ep_cmd, including its 1500 x udelay(1) wait and its
+    // "0x2000 in the completed command is an error" rule. 0 ok, -1 timeout, -2 command error.
+    int endpointCommand(uint8_t endpoint, uint32_t command, uint32_t param0, uint32_t param1 = 0,
+                        uint32_t param2 = 0);
+
+    // ep0.c: dwc3_ep0_start_trans. `slot` is the physical endpoint (0 = OUT, 1 = IN for
+    // control), one TRB each so the two directions never share a descriptor.
+    bool startTransfer(uint8_t slot, uint64_t buffer, uint32_t length, uint32_t trbType);
+    uint32_t transferRemaining(uint8_t slot) const;   // TRB size[23:0] once completed
+    uint32_t transferStatus(uint8_t slot) const;      // TRB size[31:28]; 2 = SETUP pending
+
+    uint8_t *bounce() const { return bounce_; }
+    uint64_t bouncePhys() const { return bufferPhys_ + kBounceOffset; }
+    uint32_t bounceBytes() const { return dwc3::kEp0BounceBytes; }
+
+    // ep0.c re-arms the SETUP stage after every control transfer completes; EP0's state
+    // machine is the caller, so this is part of the controller's public surface.
+    bool armSetup();
+
+    bool ready() const { return up_; }
+    // True once the core window answers: the register reads below are only safe after that.
+    bool available() const { return core_.valid(); }
+
+    // IOLog plus the sink, in that order: the console line is immediate, the ring entry is
+    // retried by the caller until the storage stack answers.
+    void note(uint32_t stage, const char *text);
+
+private:
+    enum : uint32_t {
+        kEventOffset = 0,
+        kTrbOffset = dwc3::kEventBufferBytes,   // 4096, 16-byte aligned
+        kBounceOffset = kTrbOffset + 64,        // 4160, the EP0 bounce buffer
+        kAllocationBytes = 8192,
+    };
+
+    bool allocate();
+    void release();
+    bool phyPrepare(char *line, size_t capacity);
+    bool qscratchInit(char *line, size_t capacity);
+    bool coreReset(char *line, size_t capacity);
+    bool selectDeviceMode(char *line, size_t capacity);
+    bool eventRing(char *line, size_t capacity);
+    bool configureEp(uint8_t endpoint, uint32_t maxPacket, uint32_t type, bool startConfig,
+                     char *line, size_t capacity);
+
+    Window core_;
+    Window phy_;
+    Window tcsr_;
+
+    IOBufferMemoryDescriptor *memory_;
+    uint8_t *buffer_;
+    uint64_t bufferPhys_;
+    uint8_t *events_;
+    uint8_t *trbs_;
+    uint8_t *bounce_;
+    uint32_t eventPos_;
+    bool up_;
+
+    LineSink sink_;
+    void *sinkContext_;
+};
+
+}   // namespace usb
+
+#endif   // NATIVE_USB_CONTROLLER_H

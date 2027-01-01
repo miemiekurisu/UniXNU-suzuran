@@ -13,7 +13,8 @@ import sys
 MAGIC = b'BOOTREC1'
 STAGES = {1: 'clocks-early', 2: 'clocks-raised', 3: 'cpu-early', 4: 'cpu-late',
           10: 'sdhci', 11: 'natlog-error', 12: 'natlog-ok',
-          13: 'adma2', 14: 'ddr52', 32: 'timeline'}
+          13: 'adma2', 14: 'ddr52', 32: 'timeline',
+          40: 'usb-window', 41: 'usb-core', 42: 'usb-ep0', 43: 'usb-enum'}
 TIMELINE = re.compile(r't=(\d+) ms io=(\d+) MB \(\+(\d+)\)')
 
 

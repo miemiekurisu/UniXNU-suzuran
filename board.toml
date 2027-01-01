@@ -57,6 +57,8 @@ archives = [
   "build-arm-driver.py NativeBattery",
   # Xperia Z5 Compact GPU bring-up: Adreno 430 microcode, ring and a CP_MEM_WRITE proof (drivers/NativeAdreno430).
   "build-arm-driver.py NativeAdreno430",
+  # The USB device controller in device mode: EP0 enumeration and a CDC-ACM pair (drivers/NativeUsbDevice).
+  "build-arm-driver.py NativeUsbDevice",
   # Files carried by the boot payload, written into the root file system (drivers/NativeAddon).
   "build-arm-driver.py NativeAddon",
   # backboardd's HID event services (touch screen, buttons), ported from ios-sweet (drivers/NativeHID).
