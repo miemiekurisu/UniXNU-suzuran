@@ -23,16 +23,21 @@ out8 = os.path.join(here, '..', 'root', 'out8')
 
 jobs = plistlib.load(open(os.path.join(out8, 'launchd.plist'), 'rb'))
 assert len(jobs['LaunchDaemons']) == 530, 'unexpected launchd.plist'
-jobs['LaunchDaemons']['/System/Library/LaunchDaemons/com.suzuran.gputest.plist'] = {
-    'Label': 'com.suzuran.gputest',
-    'ProgramArguments': ['/usr/libexec/suzuran-gputest'],
-    'RunAtLoad': True,
-    'KeepAlive': False,
-    'UserName': 'root',
-    'POSIXSpawnType': 'Interactive',
-    'EnablePressuredExit': False,
-    'EnableTransactions': False,
-}
+# v48: on sumire the kernel stops logging the moment the first third-party binary is exec'd
+# (the AMFI system-service line is cut mid-word, then the watchdog resets the SoC). The job is
+# left out under SUZURAN_NO_GPUTEST=1 so one boot can tell that exec path apart from the rest
+# of the daemon list; the file stays in the addon either way.
+if os.environ.get('SUZURAN_NO_GPUTEST') != '1':
+    jobs['LaunchDaemons']['/System/Library/LaunchDaemons/com.suzuran.gputest.plist'] = {
+        'Label': 'com.suzuran.gputest',
+        'ProgramArguments': ['/usr/libexec/suzuran-gputest'],
+        'RunAtLoad': True,
+        'KeepAlive': False,
+        'UserName': 'root',
+        'POSIXSpawnType': 'Interactive',
+        'EnablePressuredExit': False,
+        'EnableTransactions': False,
+    }
 # the OpenGL ES route: our library inside the window server (when the userland build has it)
 inject = os.path.exists(os.path.join(ud, 'libsuzuran.inject.dylib'))
 if inject:
