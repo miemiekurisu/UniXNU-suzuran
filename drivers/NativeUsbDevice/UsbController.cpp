@@ -76,7 +76,8 @@ void Window::write(uint32_t offset, uint32_t value)
 // ---------------------------------------------------------------------------
 Controller::Controller()
     : memory_(nullptr), buffer_(nullptr), bufferPhys_(0), events_(nullptr), trbs_(nullptr),
-      bounce_(nullptr), eventPos_(0), up_(false), sink_(nullptr), sinkContext_(nullptr)
+      bounce_(nullptr), eventPos_(0), up_(false), reset_(false), sink_(nullptr),
+      sinkContext_(nullptr)
 {
 }
 
@@ -396,24 +397,51 @@ bool Controller::bringUp()
     if (!allocate()) return false;
 
     char line[192];
-    phyPrepare(line, sizeof line);
-    note(kStageCore, line);
-    qscratchInit(line, sizeof line);
-    note(kStageCore, line);
-    if (!coreReset(line, sizeof line)) {
+    if (reset_) {
+        phyPrepare(line, sizeof line);
         note(kStageCore, line);
-        return false;
+        qscratchInit(line, sizeof line);
+        note(kStageCore, line);
+        if (!coreReset(line, sizeof line)) {
+            note(kStageCore, line);
+            return false;
+        }
+        note(kStageCore, line);
+        selectDeviceMode(line, sizeof line);
+        note(kStageCore, line);
+    } else {
+        // The firmware was serving fastboot on this very controller moments ago, so its PHY and
+        // its GCTL mode are known good. Only the device-side state machine is rebuilt: the core
+        // soft reset plus the two PHY soft resets throw away the PHY programming that made
+        // fastboot work, and there is no way back from here to that state. What the host needs
+        // is the opposite of a reset: a visible disconnect followed by a fresh attach.
+        snprintf(line, sizeof line,
+                 "usb: takeover, gctl %08x gsts %08x dsts %08x dctl %08x dcfg %08x dalepena %08x",
+                 core_.read(dwc3::kGctl), core_.read(dwc3::kGsts), core_.read(dwc3::kDsts),
+                 core_.read(dwc3::kDctl), core_.read(dwc3::kDcfg), core_.read(dwc3::kDalepena));
+        note(kStageWindow, line);
+        // dwc3-msm.c DWC3_CONTROLLER_POST_INITIALIZATION_EVENT: this SoC has a documented bug
+        // where the core's internal RAM clock wedges if it is allowed to gate itself.
+        core_.write(dwc3::kGctl, core_.read(dwc3::kGctl) | dwc3::kGctlDsblClkGtng);
+        if (!haltDevice(line, sizeof line)) {
+            note(kStageCore, line);
+            return false;
+        }
+        note(kStageCore, line);
+        if (!deviceSoftReset(line, sizeof line)) {
+            note(kStageCore, line);
+            return false;
+        }
+        note(kStageCore, line);
     }
-    note(kStageCore, line);
-    selectDeviceMode(line, sizeof line);
-    note(kStageCore, line);
     eventRing(line, sizeof line);
     note(kStageCore, line);
 
     // gadget.c:2113 __dwc3_gadget_start: DCFG keeps the firmware's other bits, loses the
-    // speed field and the device address.
+    // speed field and the device address. The address matters: fastboot enumerated on address
+    // 6, and a device that answers on 6 while the host drives address 0 never sees a SETUP.
     const uint32_t revision = core_.read(dwc3::kGsnpsid) & 0xffffU;
-    uint32_t dcfg = core_.read(dwc3::kDcfg) & ~dwc3::kDcfgSpeedMask;
+    uint32_t dcfg = core_.read(dwc3::kDcfg) & ~(dwc3::kDcfgSpeedMask | dwc3::kDcfgDevAddrMask);
     if (revision < kDwc3Revision220a) {
         // STAR#9000525659: below 2.20a, asking for USB2-only mode can leave Run/Stop
         // metastable, so those cores are always told SuperSpeed.
@@ -421,7 +449,6 @@ bool Controller::bringUp()
     } else {
         dcfg |= dwc3::kDcfgHighSpeed;
     }
-    dcfg |= dwc3::kDcfgDevAddr(0);
     core_.write(dwc3::kDcfg, dcfg);
 
     if (!configureEp(0, dwc3::kEp0MaxPacket, dwc3::kDepCmdTypeControl, true, line, sizeof line)) {
@@ -447,21 +474,16 @@ bool Controller::bringUp()
         note(kStageEp0, line);
     }
 
-    // dwc3_gadget_run_stop: RUN_STOP connects the pull-ups; DEVCTRLHLT leaves when the
-    // controller has accepted the change.
-    core_.write(dwc3::kDctl, core_.read(dwc3::kDctl) | dwc3::kDctlRunStop);
-    uint32_t waited = 0;
-    while (core_.read(dwc3::kDsts) & dwc3::kDstsDevCtrlHlt) {
-        if (++waited > 100) {
-            snprintf(line, sizeof line, "usb: the controller stayed halted (dsts %08x dctl %08x)",
-                     core_.read(dwc3::kDsts), core_.read(dwc3::kDctl));
-            note(kStageCore, line);
-            return false;
-        }
-        IODelay(100);
-    }
-
+    // DEVTEN before the pull-up: USBRst and ConnectDone are the first two events a fresh
+    // attach produces, and they would be lost if the mask went in afterwards.
     core_.write(dwc3::kDevten, kDevtenDefault);
+    // gadget.c: dwc3_gadget_pullup is a run_stop(false) followed by a run_stop(true); giving the
+    // controller the disconnect explicitly is what makes the host enumerate us from scratch.
+    IODelay(20000);
+    if (!connectLink(line, sizeof line)) {
+        note(kStageEp0, line);
+        return false;
+    }
     up_ = true;
 
     snprintf(line, sizeof line,
@@ -473,6 +495,73 @@ bool Controller::bringUp()
              core_.read(dwc3::kGsts), core_.read(dwc3::kGusb2PhyCfg0),
              core_.read(dwc3::kGuctl), core_.read(dwc3::kGctl));
     note(kStageEp0, line);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Link transitions
+// ---------------------------------------------------------------------------
+bool Controller::haltDevice(char *line, size_t capacity)
+{
+    // gadget.c: dwc3_gadget_run_stop(is_on = 0). Clearing RUN_STOP removes the D+ pull-up and
+    // DEVCTRLHLT going high is the core confirming that the device controller is halted. A host
+    // that still believes it is talking to the device from the previous enumeration only
+    // re-enumerates after it has seen that disconnect.
+    const uint32_t dctl = core_.read(dwc3::kDctl);
+    if (dctl & dwc3::kDctlRunStop) {
+        core_.write(dwc3::kDctl, dctl & ~dwc3::kDctlRunStop);
+        uint32_t waited = 0;
+        while (!(core_.read(dwc3::kDsts) & dwc3::kDstsDevCtrlHlt)) {
+            if (++waited > 100) {
+                snprintf(line, capacity,
+                         "usb: the device controller would not halt (dsts %08x dctl %08x)",
+                         core_.read(dwc3::kDsts), core_.read(dwc3::kDctl));
+                return false;
+            }
+            IODelay(100);
+        }
+    }
+    snprintf(line, capacity, "usb: disconnected for a fresh attach, dsts %08x dctl %08x",
+             core_.read(dwc3::kDsts), core_.read(dwc3::kDctl));
+    return true;
+}
+
+bool Controller::deviceSoftReset(char *line, size_t capacity)
+{
+    // gadget.c: dwc3_gadget_run_stop issues the device soft reset on every connect, and that is
+    // what clears the endpoint state and the address the previous enumeration left behind.
+    core_.write(dwc3::kDctl, core_.read(dwc3::kDctl) | dwc3::kDctlCsftRst);
+    uint32_t waited = 0;
+    while (core_.read(dwc3::kDctl) & dwc3::kDctlCsftRst) {
+        if (++waited > 500) {
+            snprintf(line, capacity, "usb: the device soft reset never completed (dctl %08x)",
+                     core_.read(dwc3::kDctl));
+            return false;
+        }
+        IODelay(1000);
+    }
+    snprintf(line, capacity, "usb: device soft reset, dcfg %08x dsts %08x",
+             core_.read(dwc3::kDcfg), core_.read(dwc3::kDsts));
+    return true;
+}
+
+bool Controller::connectLink(char *line, size_t capacity)
+{
+    // gadget.c: dwc3_gadget_run_stop(is_on = 1): KEEP_CONNECT is cleared on 1.94a and later so
+    // the connect is driven from scratch, then RUN_STOP raises the pull-up.
+    const uint32_t dctl = core_.read(dwc3::kDctl) & ~dwc3::kDctlKeepConnect;
+    core_.write(dwc3::kDctl, dctl | dwc3::kDctlRunStop);
+    uint32_t waited = 0;
+    while (core_.read(dwc3::kDsts) & dwc3::kDstsDevCtrlHlt) {
+        if (++waited > 100) {
+            snprintf(line, capacity, "usb: the controller stayed halted (dsts %08x dctl %08x)",
+                     core_.read(dwc3::kDsts), core_.read(dwc3::kDctl));
+            return false;
+        }
+        IODelay(100);
+    }
+    snprintf(line, capacity, "usb: connect, dctl %08x dsts %08x gsts %08x",
+             core_.read(dwc3::kDctl), core_.read(dwc3::kDsts), core_.read(dwc3::kGsts));
     return true;
 }
 
@@ -530,16 +619,15 @@ uint32_t Controller::poll(Event *out, uint32_t max)
             reinterpret_cast<volatile uint32_t *>(events_ + eventPos_);
         const uint32_t word0 = words[0];
         Event &event = out[taken];
-        // core.h: dwc3_event_type is is_devspec:1 then type:7; a device event is the one whose
-        // type is DWC3_EVENT_TYPE_DEV, and everything else is an endpoint event whose same bits
-        // are endpoint_number:5 and endpoint_event:4.
-        // core.h: gadget.c tests !event->type.is_devspec first: the DEV type value (0) sits
-        // in bits 1-7 of an endpoint event too (endpoint number 0, event 0), so the flag, not
-        // the value, is what tells the two apart.
+        // gadget.c:4378 dwc3_process_event_entry: !is_devspec is an endpoint event, and a
+        // device event is is_devspec set with the DEV type. core.h:1426 says the device-event
+        // record keeps device_event (bits 7:1) at 0x00 and puts the real event in devt.type
+        // (bits 11:8); reading bits 7:1 here instead made every device event look like
+        // Disconnect, so no bus reset was ever acted on and EP0 was never re-armed.
         const bool isDevSpec = (word0 & dwc3::kEventIsDevSpec) != 0;
-        event.device = !isDevSpec && (((word0 >> 1) & 0x7fU) == kEventTypeDevice);
+        event.device = isDevSpec && (((word0 >> 1) & 0x7fU) == kEventTypeDevice);
         if (event.device) {
-            event.deviceEvent = (word0 >> 1) & 0x7fU;
+            event.deviceEvent = (word0 >> 8) & 0x0fU;
             event.endpoint = 0;
             event.endpointEvent = 0;
             event.status = 0;

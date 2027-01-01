@@ -289,7 +289,7 @@ constexpr uint32_t kDepEvtStatusControlData   = 1;
 constexpr uint32_t kDepEvtStatusControlStatus = 2;
 
 constexpr uint32_t kEventBufferBytes = 4096;   // DWC3_EVENT_BUFFERS_SIZE
-constexpr uint32_t kEventBytes       = 16;
+constexpr uint32_t kEventBytes       = 4;      // core.h:4413 evt->lpos + 4
 constexpr uint32_t kEp0MaxPacket     = 64;     // high speed control endpoint
 constexpr uint32_t kEp0BounceBytes   = 2048;   // DWC3_EP0_BOUNCE_SIZE
 

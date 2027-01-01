@@ -945,6 +945,7 @@ extern "C" {
 extern volatile uint64_t cs_native4k_bytes __attribute__((weak));
 extern volatile uint64_t cs_native4k_ready_blobs __attribute__((weak));
 extern volatile uint64_t cs_native4k_cache_hits __attribute__((weak));
+extern volatile uint64_t cs_native4k_cache_saves __attribute__((weak));
 extern volatile uint64_t cs_native4k_read_ticks __attribute__((weak));
 extern volatile uint64_t cs_native4k_hash_ticks __attribute__((weak));
 extern unsigned long cs_native4k_page_checks __attribute__((weak));
@@ -976,7 +977,7 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
         char line[480];
         snprintf(line, sizeof line,
                  "n=%u t=%llu ms io=%llu MB (+%llu) r=%llu w=%llu | bus %u-bit %u Hz ddr %u dma %u | "
-                 "cs4k %llu MB blobs %llu hit %llu pages %lu read %llu ms hash %llu ms gated %u",
+                 "cs4k %llu MB blobs %llu hit %llu save %llu pages %lu read %llu ms hash %llu ms gated %u",
                  sample + 1, static_cast<unsigned long long>(ns / 1000000),
                  static_cast<unsigned long long>(bytes >> 20),
                  static_cast<unsigned long long>((bytes - lastBytes) >> 20),
@@ -987,6 +988,7 @@ void NativeSdhci::bootTimelineThread(void *self, wait_result_t)
                  &cs_native4k_bytes ? static_cast<unsigned long long>(cs_native4k_bytes >> 20) : 0ULL,
                  &cs_native4k_ready_blobs ? static_cast<unsigned long long>(cs_native4k_ready_blobs) : 0ULL,
                  &cs_native4k_cache_hits ? static_cast<unsigned long long>(cs_native4k_cache_hits) : 0ULL,
+                 &cs_native4k_cache_saves ? static_cast<unsigned long long>(cs_native4k_cache_saves) : 0ULL,
                  &cs_native4k_page_checks ? cs_native4k_page_checks : 0UL,
                  &cs_native4k_read_ticks ? static_cast<unsigned long long>(cs_native4k_read_ticks / 19200) : 0ULL,
                  &cs_native4k_hash_ticks ? static_cast<unsigned long long>(cs_native4k_hash_ticks / 19200) : 0ULL,

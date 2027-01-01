@@ -1,0 +1,29 @@
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -350,9 +350,11 @@ gc_enable( boolean_t enable )
+ 
+ 	if (enable == FALSE) {
+-		// only disable console output if it goes to the graphics console
+-		if (console_is_serial() == FALSE) {
+-			disableConsoleOutput = TRUE;
+-		}
++		/*
++		 * Redundant: gc_enabled already stops the drawing in vcputc_options, and the native
++		 * console ring records every character for the storage driver. Setting it here made a
++		 * graphics boot (one without -v) drop every later printf with nothing on the medium to
++		 * show it happened, which reads as a hang.
++		 */
+ 		gc_enabled           = FALSE;
+ 		gc_ops.enable(FALSE);
+ 	}
+@@ -2810,9 +2810,9 @@
+ static void
+ gc_pause( boolean_t pause, boolean_t graphics_now )
+ {
+ 	VCPUTC_LOCK_LOCK();
+ 
+-	disableConsoleOutput = (pause && !console_is_serial());
++	/* A paused screen stops the drawing through gc_enabled; the ring keeps recording. */
+ 	gc_enabled           = (!pause && !graphics_now);
+ 
+ 	VCPUTC_LOCK_UNLOCK();

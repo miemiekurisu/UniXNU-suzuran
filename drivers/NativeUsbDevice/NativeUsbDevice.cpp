@@ -118,6 +118,12 @@ bool NativeUsbDevice::start(IOService *provider)
         IOLog("NativeUsb: disabled (nativeusb=0)\n");
         return true;
     }
+    // 0 (the default) keeps the firmware's PHY and GCTL state and only rebuilds the device side;
+    // 1 replays the kernel's full core+PHY reset path, which is the path that never enumerated.
+    uint32_t reset = 0;
+    PE_parse_boot_argn("nativeusb_reset", &reset, sizeof reset);
+    controller_.setResetMode(reset != 0);
+    IOLog("NativeUsb: %s bring-up\n", reset ? "reset" : "takeover");
 
     queue_.lock = IOLockAlloc();
     if (!queue_.lock) {
@@ -175,6 +181,7 @@ void NativeUsbDevice::run()
 
     usb::Event events[8];
     uint32_t idle = 0;
+    bool sawEvent = false;
     uint32_t stalled = 0;
     uint32_t alive = 0;
     uint32_t nextBeat = 5000;
@@ -196,6 +203,10 @@ void NativeUsbDevice::run()
             continue;
         }
         const uint32_t count = controller_.poll(events, 8);
+        if (count != 0 && !sawEvent) {
+            sawEvent = true;
+            controller_.note(usb::Controller::kStageEnum, "usb: the event ring produced an event");
+        }
         for (uint32_t i = 0; i < count; i++) ep0_.handle(events[i]);
         if (count != 0) {
             idle = 0;
@@ -216,10 +227,13 @@ void NativeUsbDevice::run()
                   ep0_.configured() ? 1U : 0U);
             char line[160];
             snprintf(line, sizeof line,
-                     "usb: alive, gsts %08x dsts %08x dcfg %08x dctl %08x dalepena %08x cfg %u",
+                     "usb: alive, gsts %08x dsts %08x dcfg %08x dctl %08x dalepena %08x "
+                     "gevnt %u cfg %u",
                      controller_.read(dwc3::kGsts), controller_.read(dwc3::kDsts),
                      controller_.read(dwc3::kDcfg), controller_.read(dwc3::kDctl),
-                     controller_.read(dwc3::kDalepena), ep0_.configured() ? 1U : 0U);
+                     controller_.read(dwc3::kDalepena),
+                     controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
+                     ep0_.configured() ? 1U : 0U);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
         }
     }

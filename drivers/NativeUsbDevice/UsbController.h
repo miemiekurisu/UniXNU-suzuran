@@ -106,6 +106,11 @@ public:
     // True once the core window answers: the register reads below are only safe after that.
     bool available() const { return core_.valid(); }
 
+    // false (the default) takes the controller over where the firmware left it: no core soft
+    // reset and no PHY soft resets, because the PHY programming that made fastboot enumerate
+    // cannot be reproduced from here. true replays the kernel's full reset path instead.
+    void setResetMode(bool reset) { reset_ = reset; }
+
     // IOLog plus the sink, in that order: the console line is immediate, the ring entry is
     // retried by the caller until the storage stack answers.
     void note(uint32_t stage, const char *text);
@@ -127,6 +132,11 @@ private:
     bool eventRing(char *line, size_t capacity);
     bool configureEp(uint8_t endpoint, uint32_t maxPacket, uint32_t type, bool startConfig,
                      char *line, size_t capacity);
+    // Clearing RUN_STOP removes the D+ pull-up: the disconnect a host needs before it will
+    // enumerate us again. gadget.c runs exactly this transition in dwc3_gadget_run_stop.
+    bool haltDevice(char *line, size_t capacity);
+    bool deviceSoftReset(char *line, size_t capacity);
+    bool connectLink(char *line, size_t capacity);
 
     Window core_;
     Window phy_;
@@ -140,6 +150,7 @@ private:
     uint8_t *bounce_;
     uint32_t eventPos_;
     bool up_;
+    bool reset_;
 
     LineSink sink_;
     void *sinkContext_;
