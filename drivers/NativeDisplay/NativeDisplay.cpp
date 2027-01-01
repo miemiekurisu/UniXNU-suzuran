@@ -166,6 +166,9 @@ public:
 	IOLock       *fFlipLock;
 	IOLock       *fPresentLock;   /* one present at a time: SwapEnd's copy and the timer's */
 	bool          fSyncPresent;   /* present in SwapEnd (boot-arg lumiafb_sync, default 1) */
+	uintptr_t     fDrawPixels;    /* what present() writes: the panel's memory, or the back buffer */
+	bool          fCpuFlip;       /* lumiafb_flip=2: the second buffer is in the panel's carveout */
+	bool          fBufCleared[2]; /* each buffer is cleared once before its first frame */
 
 	void probeFlip();
 	void flipTo(int which);
@@ -265,6 +268,7 @@ AppleCLCD::start(IOService *provider)
 	fClients = OSArray::withCapacity(4);
 	fSurface = native_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, NATIVE_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+	fDrawPixels = fPixels;
 	if (fSurface != NULL && fPixels != 0 && fPhys != 0 && fPhys + (uint64_t)fRowBytes * fHeight <= 0x100000000ULL &&
 	    (fRowBytes & 127) == 0) {
 		/* the panel, for the GPU to draw onto (NativeAdreno430's HAKIOS_GPU_SURFACE: eagl's present_to_panel) */
@@ -368,7 +372,12 @@ AppleCLCD::probeFlip()
 	uint32_t on = 1, gl = 0;
 	PE_parse_boot_argn("suzurangl", &gl, sizeof(gl));
 	PE_parse_boot_argn("lumiafb_flip", &on, sizeof(on));
-	if (gl != 1 || on == 0 || fSurface == NULL || !fSurface->gpuPanel) {
+	fCpuFlip = on == 2;
+	if (on == 0 || fSurface == NULL) {
+		return;
+	}
+	/* 1: the GPU draws into the second buffer (needs suzurangl); 2: the CPU copies into it. */
+	if (on != 2 && (gl != 1 || !fSurface->gpuPanel)) {
 		return;
 	}
 	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MDSS_BASE, NATIVE_MDSS_SIZE, kIODirectionInOut);
@@ -415,6 +424,29 @@ AppleCLCD::probeFlip()
 	fPanel[0] = fSurface;
 	fFront = 0;
 	fFlip = true;
+	if (fCpuFlip) {
+		/*
+		 * The second buffer goes into the same carveout as the first (LK's continuous splash, 34 MiB
+		 * from 0x03400000): the pipe's DMA reads that region and nothing else allocates from it. One
+		 * frame is 0x7f8000 bytes, so the next megabyte boundary leaves the first one untouched.
+		 */
+		if (fPhys != 0x03400000ULL) {
+			IOLog("NativeDisplay: flip: panel memory at 0x%llx is not the carveout: one buffer\n", fPhys);
+			fFlip = false;
+			return;
+		}
+		fPanel[1] = native_surface_create_physical(fPhys + 0x800000ULL, fWidth, fHeight, fRowBytes,
+		    NATIVE_FB_FORMAT_BGRA);
+		if (fPanel[1] == NULL || fPanel[1]->kernelAddress() == 0) {
+			IOLog("NativeDisplay: flip: no second buffer at 0x%llx: one buffer\n", fPhys + 0x800000ULL);
+			OSSafeReleaseNULL(fPanel[1]);
+			fFlip = false;
+			return;
+		}
+		fPanel[1]->gpuPhys = (uint32_t)(fPhys + 0x800000ULL);   /* flipTo writes it to the pipe */
+		IOLog("NativeDisplay: flip: second buffer surface %u at 0x%08x (carveout)\n", fPanel[1]->id,
+		    fPanel[1]->gpuPhys);
+	}
 	IOLog("NativeDisplay: flip: pipe at 0x%05x (flush 0x%x), ctl at 0x%04x: frames are flipped to\n", fPipeOff,
 	    fFlushBits, fCtlOff);
 }
@@ -441,6 +473,12 @@ AppleCLCD::panelBack()
 		return fSurface != NULL ? fSurface->id : 0;
 	}
 	IOLockLock(fFlipLock);
+	if (fPanel[1] == NULL && fCpuFlip) {
+		IOLog("NativeDisplay: flip: the carveout buffer is missing: one buffer\n");
+		fFlip = false;
+		IOLockUnlock(fFlipLock);
+		return fSurface->id;
+	}
 	if (fPanel[1] == NULL) {
 		fPanel[1] = native_surface_create_gpu_panel(fWidth, fHeight, fRowBytes, NATIVE_FB_FORMAT_BGRA);
 		if (fPanel[1] == NULL) {
@@ -637,7 +675,21 @@ AppleCLCD::swap(const uint8_t *rec)
 		 * frontier and half-drawn or garbage rows below it - the flicker along the lower screen.
 		 */
 		IOLockLock(fPresentLock);
-		present(rec);
+		if (fFlip && fCpuFlip && fPanel[1] != NULL) {
+			/* Copy into the buffer the pipe is not scanning, then point the pipe at it. */
+			int back = 1 - fFront;
+			fDrawPixels = fPanel[back]->kernelAddress();
+			if (!fBufCleared[back]) {
+				bzero((void *)fDrawPixels, (size_t)fRowBytes * fHeight);
+				fBufCleared[back] = true;
+			}
+			present(rec);
+			IOLockLock(fFlipLock);
+			flipTo(back);
+			IOLockUnlock(fFlipLock);
+		} else {
+			present(rec);
+		}
 		IOLockUnlock(fPresentLock);
 		return;
 	}
@@ -666,7 +718,7 @@ AppleCLCD::present(const uint8_t *rec)
 			/* The centred canvas never paints the bands around it: clear the
 			 * console text out of them once. */
 			for (uint32_t y = 0; y < fHeight; y++) {
-				bzero((void *)(fPixels + (uint64_t)y * fRowBytes), (size_t)fWidth * 4);
+				bzero((void *)(fDrawPixels + (uint64_t)y * fRowBytes), (size_t)fWidth * 4);
 			}
 		}
 	}
@@ -700,7 +752,7 @@ AppleCLCD::present(const uint8_t *rec)
 			s->release();
 			continue;
 		}
-		if (fFlip && fFront != 0) {
+		if (fFlip && !fCpuFlip && fFront != 0) {
 			IOLockLock(fFlipLock);
 			fBackReady = false;
 			flipTo(0);      /* a frame the CPU copies goes to the bootloader's panel memory: show that */
@@ -768,7 +820,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 		if (src != 0 && bpe == 4) {
 			for (int32_t y = 0; y < h; y++) {
-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+				memcpy((void *)(fDrawPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
 				    (size_t)w * 4);
 			}
@@ -781,7 +833,7 @@ AppleCLCD::present(const uint8_t *rec)
 	 */
 	if (clearBars) {
 		for (uint32_t y = 0; y < fHeight; y++) {
-			uint8_t *row = (uint8_t *)(fPixels + (uint64_t)y * fRowBytes);
+			uint8_t *row = (uint8_t *)(fDrawPixels + (uint64_t)y * fRowBytes);
 			if (y < fFitY || y >= fFitY + fFitH) {
 				bzero(row, (size_t)fWidth * 4);
 				continue;
@@ -862,7 +914,7 @@ AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy
 			}
 			built = ly;
 		}
-		memcpy((void *)(fPixels + (uint64_t)(fFitY + py) * fRowBytes + (uint64_t)(fFitX + px0) * 4),
+		memcpy((void *)(fDrawPixels + (uint64_t)(fFitY + py) * fRowBytes + (uint64_t)(fFitX + px0) * 4),
 		    outrow + px0, (size_t)span * 4);
 	}
 	/* how long the copies take: a line for every 300 */
