@@ -642,12 +642,58 @@ bool NativeSdhci::readBlocksDma(uint64_t lba, uint32_t count)
     return ok;
 }
 
-bool NativeSdhci::readBlocksPio(uint64_t lba, uint32_t count, void *bytes)
+bool NativeSdhci::recoverCard()
+{
+    // A failed PIO transfer detaches the card. The host reset plus CMD12 in recover() can bring the
+    // same card back without re-running identification, so a single bad transfer must not take the
+    // medium away for the rest of the boot.
+    if (!card.ready()) card.reattach();
+    return card.recover();
+}
+
+bool NativeSdhci::dropToSdr(const char *why)
+{
+    if (!ddr) return false;
+    IOLog("NativeSdhci: %s; DDR52 off for this boot, back to 50 MHz SDR\n", why ? why : "a transfer failed");
+    if (!card.ready()) card.reattach();
+    card.recover();
+    if (!card.setExtCsd(183, 2)) return false;
+    if (!setBusClock(lumia950::kHighSpeedHz)) return false;
+    ddr = false;
+    card.recover();
+    return true;
+}
+
+// Reads that are allowed to fail without taking the whole medium offline: the GPT/HFS probes and the
+// boot-record scan. One recovery and one SDR retry are enough to ride out the DDR52 data-CRC edge
+// seen at boot 34; if the card still refuses, the caller decides whether that is fatal.
+bool NativeSdhci::readBlocksProbe(uint64_t lba, uint32_t count, void *bytes)
 {
     if (card.readBlocks(lba, count, static_cast<u8 *>(bytes))) return true;
+    recoverCard();
+    if (card.readBlocks(lba, count, static_cast<u8 *>(bytes))) return true;
+    if (dropToSdr("a read failed") && card.readBlocks(lba, count, static_cast<u8 *>(bytes))) return true;
+    return false;
+}
+
+bool NativeSdhci::readBlocksPio(uint64_t lba, uint32_t count, void *bytes)
+{
+    if (readBlocksProbe(lba, count, bytes)) return true;
     online = false;
     __atomic_store_n(&native_sdhci_ready, 0, __ATOMIC_RELAXED);
     logFailure();
+    return false;
+}
+
+// The same policy for the log and boot record: a failed write is retried after recovery and, when
+// DDR52 is active, after falling back to SDR. A write refused by the window is not a card failure.
+bool NativeSdhci::writeBlocksProbe(uint64_t lba, uint32_t count, const uint8_t *bytes)
+{
+    if (card.writeBlocks(lba, count, bytes)) return true;
+    if (card.error() == WarmCardError::WriteRefused) return false;
+    recoverCard();
+    if (card.writeBlocks(lba, count, bytes)) return true;
+    if (dropToSdr("a write failed") && card.writeBlocks(lba, count, bytes)) return true;
     return false;
 }
 
@@ -754,16 +800,23 @@ void putLe32(uint8_t *p, uint32_t value)
 
 bool NativeSdhci::writeLogBlocks(uint64_t lba, uint32_t count, const uint8_t *bytes)
 {
-    if (logPanicking) return online && card.writeBlocks(lba, count, bytes);
+    if (logPanicking) return card.writeBlocks(lba, count, bytes);
     IOLockLock(gate);
-    const bool ok = online && card.writeBlocks(lba, count, bytes);
-    if (ok) __atomic_fetch_add(&native_sdhci_writes, 1, __ATOMIC_RELAXED);
-    IOLockUnlock(gate);
-    if (!ok && logging) {
-        logging = false;
-        IOLog("NativeSdhci: console log write at LBA %llu failed (%s); log stopped\n",
-              static_cast<unsigned long long>(lba), hostErrorName(host.result().error));
+    const bool ok = writeBlocksProbe(lba, count, bytes);
+    if (ok) {
+        // The log just proved the medium works; let ordinary I/O resume after a recoverable error.
+        online = true;
+        __atomic_store_n(&native_sdhci_ready, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&native_sdhci_writes, 1, __ATOMIC_RELAXED);
+        logWriteFailures = 0;
+    } else if (logging) {
+        ++logWriteFailures;
+        if (logWriteFailures <= 4 || (logWriteFailures % 60) == 0) {
+            IOLog("NativeSdhci: console log write at LBA %llu failed (%s), retrying (failure %u)\n",
+                  static_cast<unsigned long long>(lba), hostErrorName(host.result().error), logWriteFailures);
+        }
     }
+    IOLockUnlock(gate);
     return ok;
 }
 
@@ -803,8 +856,10 @@ extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text)
 bool NativeSdhci::openBootRecord()
 {
     if (bootRecordOpen) return true;
-    if (bootRecordTried) return false;
-    bootRecordTried = true;
+    // setupDdr() calls this before the medium is published. An early miss is not permanent: keep a
+    // small retry budget so the lifecycle line written after start() can still open the record.
+    if (bootRecordTries >= 8) return false;
+    ++bootRecordTries;
     if (!card.writable() || windowLast <= windowFirst ||
         windowLast < lumia950::kConsoleLogBlocks + kBootRecordBlocks + 2) {
         bootRecordWhy = "writes are off";
@@ -813,7 +868,7 @@ bool NativeSdhci::openBootRecord()
     bootRecordLba = windowLast - lumia950::kConsoleLogBlocks - kBootRecordBlocks;
     alignas(8) uint8_t block[lumia950::kLogicalBlockBytes];
     IOLockLock(gate);
-    const bool read = online && readBlocksPio(windowFirst + 2, 1, block);
+    const bool read = readBlocksProbe(windowFirst + 2, 1, block);
     IOLockUnlock(gate);
     if (!read) {
         bootRecordWhy = "the volume header did not read";
@@ -829,7 +884,7 @@ bool NativeSdhci::openBootRecord()
     uint32_t last = 0;
     for (uint32_t i = 0; i < kBootRecordBlocks; ++i) {
         IOLockLock(gate);
-        const bool ok = online && readBlocksPio(bootRecordLba + i, 1, block);
+        const bool ok = readBlocksProbe(bootRecordLba + i, 1, block);
         IOLockUnlock(gate);
         if (!ok) continue;
         if (memcmp(block, kBootRecordMagic, sizeof kBootRecordMagic) == 0) {
@@ -865,11 +920,7 @@ bool NativeSdhci::appendBootRecord(uint32_t stage, const char *text)
     memcpy(block + 32, text, length);
     const uint64_t lba = bootRecordLba + (bootRecordSeq % kBootRecordBlocks);
     IOLockLock(gate);
-    bool ok = online && card.writeBlocks(lba, 1, block);
-    if (!ok) {
-        card.recover();
-        ok = online && card.writeBlocks(lba, 1, block);
-    }
+    const bool ok = writeBlocksProbe(lba, 1, block);
     IOLockUnlock(gate);
     if (!ok) {
         IOLog("NativeSdhci: boot record write at LBA %llu failed (%s)\n",
@@ -1362,7 +1413,7 @@ IOReturn NativeSdhci::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
                 status = kIOReturnIOError;
                 break;
             }
-            if (!card.writeBlocks(lba, chunk, bounce)) {
+            if (!writeBlocksProbe(lba, chunk, bounce)) {
                 if (card.error() == WarmCardError::WriteRefused) {
                     if (!writeRefused) {
                         writeRefused = true;

@@ -65,6 +65,10 @@ private:
     bool identifyCold();
     void findWritableWindow();
     bool readBlocksPio(uint64_t lba, uint32_t count, void *bytes);
+    bool readBlocksProbe(uint64_t lba, uint32_t count, void *bytes);
+    bool writeBlocksProbe(uint64_t lba, uint32_t count, const uint8_t *bytes);
+    bool recoverCard();
+    bool dropToSdr(const char *why);
     void setupDma();
     void measureReadSpeed();
     bool readBlocksDma(uint64_t lba, uint32_t count);
@@ -129,6 +133,7 @@ private:
     uint64_t logFlushed = 0;     // console ring bytes already on the medium
     uint64_t logLost = 0;
     uint64_t logFlushes = 0;
+    uint32_t logWriteFailures = 0;
     uint32_t logBoot = 0;
     bool     logging = false;
     bool     logPanicking = false;
@@ -137,7 +142,7 @@ private:
     uint64_t    bootRecordLba = 0;
     uint32_t    bootRecordSeq = 0;
     bool        bootRecordOpen = false;
-    bool        bootRecordTried = false;
+    uint32_t    bootRecordTries = 0;
     const char *bootRecordWhy = nullptr;
     sdhci::PollingHost host;
     sdhci::WarmCard card;
