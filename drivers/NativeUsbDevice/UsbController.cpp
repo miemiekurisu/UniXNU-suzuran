@@ -143,6 +143,8 @@ bool Controller::allocate()
     bounce_ = buffer_ + kBounceOffset;
     log_ = buffer_ + kLogOffset;
     logPhys_ = bufferPhys_ + kLogOffset;
+    cmd_ = buffer_ + kCommandOffset;
+    cmdPhys_ = bufferPhys_ + kCommandOffset;
     eventPos_ = 0;
     return true;
 }
@@ -428,6 +430,8 @@ bool Controller::configureData(char *line, size_t capacity)
              core_.read(dwc3::kGtxFifoSiz(1)), core_.read(dwc3::kGtxFifoSiz(2)),
              core_.read(dwc3::kGtxFifoSiz(3)), core_.read(dwc3::kGrxFifoSiz(0)));
     logReady_ = true;
+    outBusy_ = false;
+    outArmed_ = 0;
     return true;
 }
 
@@ -450,6 +454,22 @@ void Controller::endLogTransfer()
     // waits for the command; a bulk IN TRB the host never asked for is retired the same way.
     endpointCommand(kEpDataIn, dwc3::kDepCmdEndTransfer, 0);
     logBusy_ = false;
+}
+
+bool Controller::startCommandTransfer(uint32_t count)
+{
+    if (!logReady_ || outBusy_ || count == 0) return false;
+    if (count > kCommandBytes) count = kCommandBytes;
+    outBusy_ = true;
+    outArmed_ = count;
+    // gadget.c: a queued request only becomes visible to the core when the endpoint is
+    // kicked; for OUT that is the same STARTTRANSFER used for IN, pointing at the TRB.
+    if (!startTransfer(kEpDataOut, cmdPhys_, count, dwc3::kTrbCtlNormal)) {
+        outBusy_ = false;
+        outArmed_ = 0;
+        return false;
+    }
+    return true;
 }
 
 bool Controller::bringUp()

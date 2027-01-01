@@ -416,7 +416,7 @@ void probeRmi4()
 extern "C" void native_hid_touch(int finger, int down, int x, int y) __attribute__((weak));
 
 constexpr uint32_t kFingers = 10, kObjectBytes = 8;   // synaptics,num-of-fingers; F12 data1 object size
-constexpr uint32_t kPanelW = 1440, kPanelH = 2560;    // synaptics,display-coords 0 0 1439 2559
+constexpr uint32_t kPanelW = 1080, kPanelH = 1920;    // kitakami_common preset_x_max/y_max 1079/1919
 
 struct F12Layout { uint8_t fingers; uint16_t maxX, maxY; bool interrupts; uint8_t irqMask; };
 

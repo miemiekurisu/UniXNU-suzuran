@@ -379,8 +379,8 @@ OSDefineMetaClassAndStructors(NativeHIDButtons, IOHIDEventService);
  * app-switcher gesture.
  */
 #define NATIVE_TOUCH_EDGE_PX 48
-#define NATIVE_PANEL_W 1440
-#define NATIVE_PANEL_H 2560
+#define NATIVE_PANEL_W 1080
+#define NATIVE_PANEL_H 1920
 class NativeHIDTouch : public IOHIDEventService {
 	OSDeclareDefaultStructors(NativeHIDTouch);
 public:
@@ -459,8 +459,8 @@ NativeHIDTouch::start(IOService *provider)
 	}
 	/* The digitizer covers the main display (backboardd maps it 1:1). */
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
-	setProperty("SurfaceWidth", (unsigned long long)(71 << 16), 32);	/* mm, 16.16: 5.7" 16:9 panel */
-	setProperty("SurfaceHeight", (unsigned long long)(126 << 16), 32);
+	setProperty("SurfaceWidth", (unsigned long long)(65 << 16), 32);	/* mm, 16.16: 5.2" 16:9 panel */
+	setProperty("SurfaceHeight", (unsigned long long)(115 << 16), 32);
 	gNativeTouch = this;
 	registerService();
 	IOLog("NativeHID: touch registered\n");
@@ -468,7 +468,7 @@ NativeHIDTouch::start(IOService *provider)
 }
 
 /*
- * Touch coordinates are panel pixels (synaptics,display-coords 0 0 1439 2559). The firmware
+ * Touch coordinates are panel pixels (kitakami_common preset_x_max/y_max 1079/1919). The firmware
  * framebuffer the display hardware scales onto the panel is smaller (1080x1920), and NativeDisplay
  * puts the presented canvas somewhere in it (native_display_geometry): panel -> framebuffer ->
  * canvas pixels, clamped to the canvas. Without the display, the canvas is the panel.

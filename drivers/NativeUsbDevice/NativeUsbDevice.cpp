@@ -18,18 +18,23 @@
 #define NATIVE_TARGET_SUZURAN 1
 #endif
 #include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <stdarg.h>
 
 #include "Ep0Control.h"
 #include "UsbController.h"
 #include "UsbDescriptors.h"
 
 extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __attribute__((weak));
+// NativeDisplay owns the MDSS mapping; these are absent when the display driver did not load.
+extern "C" void native_display_dump_pp(void) __attribute__((weak));
+extern "C" int native_display_pp_write(uint32_t offset, uint32_t value) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -96,6 +101,99 @@ void tunnelDirect(BootQueue *queue, const char *text)
     IOLockUnlock(queue->lock);
 }
 
+// --- the host -> device command channel ----------------------------------------------------
+constexpr uint32_t kCommandLineBytes = 128;
+
+struct CommandWindow {
+    uint64_t base;
+    uint32_t size;
+};
+
+// Only the register blocks this port owns are readable. A stray address in a hole aborts the
+// load, and a debugging command is not a good reason to risk that.
+constexpr CommandWindow kCommandWindows[] = {
+    { 0xf9000000ull, 0x00100000 },   // BLSP1
+    { 0xf9200000ull, 0x00010000 },   // DWC3
+    { 0xf9900000ull, 0x00100000 },   // BLSP2 (the ClearPad sits at 0xf9928000)
+    { 0xfc400000ull, 0x00100000 },   // GCC
+    { 0xfd500000ull, 0x00004000 },   // TLMM
+    { 0xfd8c0000ull, 0x00010000 },   // MMSS clock controller
+    { 0xfd900000ull, 0x00080000 },   // MDSS, including PP0 at +0x71000
+    { 0xfdb00000ull, 0x00040000 },   // KGSL
+};
+
+char *nextToken(char **cursor)
+{
+    char *s = *cursor;
+    while (*s == ' ') s++;
+    if (*s == 0) {
+        *cursor = s;
+        return nullptr;
+    }
+    char *token = s;
+    while (*s != 0 && *s != ' ') s++;
+    if (*s != 0) *s++ = 0;
+    *cursor = s;
+    return token;
+}
+
+bool parseHex(const char *text, uint32_t *value)
+{
+    if (text == nullptr || *text == 0) return false;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) text += 2;
+    uint32_t v = 0, digits = 0;
+    for (; *text; text++, digits++) {
+        uint32_t d;
+        if (*text >= '0' && *text <= '9') d = uint32_t(*text - '0');
+        else if (*text >= 'a' && *text <= 'f') d = uint32_t(*text - 'a' + 10);
+        else if (*text >= 'A' && *text <= 'F') d = uint32_t(*text - 'A' + 10);
+        else return false;
+        if (digits >= 8) return false;
+        v = (v << 4) | d;
+    }
+    if (digits == 0) return false;
+    *value = v;
+    return true;
+}
+
+bool commandWindowAllows(uint64_t phys, uint32_t length)
+{
+    const uint64_t end = phys + length;
+    if (length == 0 || end < phys) return false;
+    for (uint32_t i = 0; i < sizeof kCommandWindows / sizeof kCommandWindows[0]; i++) {
+        const uint64_t windowEnd = kCommandWindows[i].base + kCommandWindows[i].size;
+        if (phys >= kCommandWindows[i].base && end <= windowEnd) return true;
+    }
+    return false;
+}
+
+bool readPhysical(uint64_t phys, uint32_t length, uint8_t *out)
+{
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(phys), length, kIODirectionIn);
+    if (md == nullptr) return false;
+    IOMemoryMap *map = md->map(kIOMapInhibitCache);
+    OSSafeReleaseNULL(md);
+    if (map == nullptr) return false;
+    memcpy(out, reinterpret_cast<const void *>(map->getVirtualAddress()), length);
+    map->release();
+    return true;
+}
+
+void tunnelHexdump(BootQueue *queue, uint64_t phys, const uint8_t *bytes, uint32_t length)
+{
+    char text[96];
+    for (uint32_t done = 0; done < length; done += 16) {
+        uint32_t n = snprintf(text, sizeof text, "@@ %08llx:",
+                              static_cast<unsigned long long>(phys + done));
+        for (uint32_t i = 0; i < 16 && done + i < length; i++) {
+            n += snprintf(text + n, sizeof text - n, " %02x", bytes[done + i]);
+        }
+        snprintf(text + n, sizeof text - n, "\r\n");
+        tunnelDirect(queue, text);
+    }
+}
+
 // NativeSdhci answers false until the eMMC path is up, which took up to 30 s in boot 13
 // (NativeCpuClock's early thread waits that long); a line is given two minutes before it is
 // dropped so one failing write cannot hold the queue forever.
@@ -151,6 +249,13 @@ private:
     uint32_t logInFlight_ = 0;   // bytes handed to the core and not yet completed
     uint32_t logSent_ = 0;       // bytes the host actually collected
     uint64_t consoleCursor_ = 0; // console characters already handed to the tunnel
+    void commandBytes(const uint8_t *data, uint32_t length);
+    void handleCommand(char *line);
+    void reply(const char *format, ...);
+    char commandLine_[kCommandLineBytes] = {};
+    uint32_t commandFill_ = 0;
+    bool commandOverflow_ = false;
+    uint32_t commands_ = 0;
 };
 OSDefineMetaClassAndStructors(NativeUsbDevice, IOService)
 
@@ -286,6 +391,7 @@ void NativeUsbDevice::run()
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
     uint64_t logBegan = 0;
+    uint64_t lastCommandArm = 0;
     uint64_t loopBegan = mach_absolute_time();
     uint64_t loopGapMs = 0;
     for (;;) {
@@ -324,6 +430,17 @@ void NativeUsbDevice::run()
         }
         for (uint32_t i = 0; i < count; i++) {
             const usb::Event &event = events[i];
+            // A completed bulk OUT block is a host command; parse it outside the event ring and
+            // arm the next one after the loop.
+            if (!event.device && event.endpoint == usb::kEpDataOut &&
+                event.endpointEvent == dwc3::kDepEvtXferComplete) {
+                const uint32_t left = controller_.transferRemaining(usb::kEpDataOut);
+                const uint32_t armed = controller_.commandArmed();
+                uint32_t got = armed > left ? armed - left : 0;
+                if (got > controller_.commandCapacity()) got = controller_.commandCapacity();
+                if (got != 0) commandBytes(controller_.commandBuffer(), got);
+                controller_.commandComplete();
+            }
             // Ep0Control drops every endpoint above 1, so the bulk IN completion that frees the
             // console buffer is retired here.
             if (!event.device && event.endpoint == usb::kEpDataIn &&
@@ -341,6 +458,19 @@ void NativeUsbDevice::run()
             ep0_.handle(event);
         }
         pumpConsole();
+        if (controller_.logReady() && controller_.commandIdle()) {
+            uint64_t armedAgo = 0;
+            if (lastCommandArm != 0) absolutetime_to_nanoseconds(now - lastCommandArm, &armedAgo);
+            if (lastCommandArm == 0 || armedAgo >= 5000000000ull) {
+                if (!controller_.startCommandTransfer(controller_.commandCapacity())) {
+                    lastCommandArm = now;
+                    controller_.note(usb::Controller::kStageEnum,
+                                     "usb: the command transfer did not start");
+                } else {
+                    lastCommandArm = 0;
+                }
+            }
+        }
         if (controller_.logReady() && controller_.logIdle()) {
             const uint32_t bytes = drainTunnel(controller_.logBuffer(),
                                                controller_.logCapacity());
@@ -406,5 +536,90 @@ void NativeUsbDevice::run()
                 logBegan = 0;
             }
         }
+    }
+}
+
+// --- command parsing ----------------------------------------------------------------------
+
+void NativeUsbDevice::reply(const char *format, ...)
+{
+    char text[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    tunnelDirect(&queue_, text);
+}
+
+void NativeUsbDevice::commandBytes(const uint8_t *data, uint32_t length)
+{
+    for (uint32_t i = 0; i < length; i++) {
+        const char c = static_cast<char>(data[i]);
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (commandOverflow_) {
+                commandOverflow_ = false;
+                commandFill_ = 0;
+                reply("@@ line too long\r\n");
+            } else if (commandFill_ != 0) {
+                commandLine_[commandFill_] = 0;
+                handleCommand(commandLine_);
+                commandFill_ = 0;
+            }
+            continue;
+        }
+        if (commandFill_ + 1 < sizeof commandLine_) commandLine_[commandFill_++] = c;
+        else commandOverflow_ = true;
+    }
+}
+
+// Commands are lines that start with @@ so a stray byte from a terminal never reaches this.
+// Everything here runs on the USB thread and must stay bounded: no loops that wait on hardware.
+void NativeUsbDevice::handleCommand(char *line)
+{
+    char *cursor = line;
+    char *command = nextToken(&cursor);
+    if (command == nullptr || command[0] != '@' || command[1] != '@') return;
+    command += 2;
+    commands_++;
+
+    if (strcmp(command, "help") == 0) {
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | md <phys> <len> | echo <text>\r\n");
+    } else if (strcmp(command, "ver") == 0) {
+        reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
+    } else if (strcmp(command, "pp") == 0) {
+        if (native_display_dump_pp != nullptr) native_display_dump_pp();
+        else reply("@@ pp: NativeDisplay is not loaded\r\n");
+    } else if (strcmp(command, "ppw") == 0) {
+        uint32_t offset = 0, value = 0;
+        char *a = nextToken(&cursor), *b = nextToken(&cursor);
+        if (!parseHex(a, &offset) || !parseHex(b, &value)) {
+            reply("@@ ppw: usage: @@ppw <pp0 offset> <value>\r\n");
+        } else if (native_display_pp_write == nullptr) {
+            reply("@@ ppw: NativeDisplay is not loaded\r\n");
+        } else {
+            const int ret = native_display_pp_write(offset, value);
+            reply("@@ ppw +0x%x = 0x%x -> %d\r\n", offset, value, ret);
+        }
+    } else if (strcmp(command, "md") == 0) {
+        uint32_t phys = 0, length = 0;
+        char *a = nextToken(&cursor), *b = nextToken(&cursor);
+        uint8_t bytes[256];
+        if (!parseHex(a, &phys) || !parseHex(b, &length) || length == 0 ||
+            length > sizeof bytes || (length & 3) != 0) {
+            reply("@@ md: usage: @@md <phys> <bytes, multiple of 4, <=256>\r\n");
+        } else if (!commandWindowAllows(phys, length)) {
+            reply("@@ md: %x+%u is outside the readable windows\r\n", phys, length);
+        } else if (!readPhysical(phys, length, bytes)) {
+            reply("@@ md: %x+%u did not map\r\n", phys, length);
+        } else {
+            tunnelHexdump(&queue_, phys, bytes, length);
+            reply("@@ md: %u bytes at %x\r\n", length, phys);
+        }
+    } else if (strcmp(command, "echo") == 0) {
+        while (*cursor == ' ') cursor++;
+        reply("@@ %s\r\n", cursor);
+    } else {
+        reply("@@ unknown command '%s'\r\n", command);
     }
 }

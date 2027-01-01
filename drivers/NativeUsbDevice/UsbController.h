@@ -129,6 +129,14 @@ public:
     uint32_t logCapacity() const { return kLogBytes - 1; }
     bool startLogTransfer(uint32_t count);
     void logComplete() { logBusy_ = false; }
+    // Host -> device commands ride the bulk OUT endpoint. One 512-byte TRB stays armed; the
+    // caller parses the completed block and arms the next one.
+    uint8_t *commandBuffer() { return cmd_; }
+    uint32_t commandCapacity() const { return kCommandBytes; }
+    bool commandIdle() const { return !outBusy_; }
+    uint32_t commandArmed() const { return outArmed_; }
+    bool startCommandTransfer(uint32_t count);
+    void commandComplete() { outBusy_ = false; }
     // A host that never reads leaves a bulk IN TRB queued forever; gadget.c retires it with
     // ENDTRANSFER, and so does this driver when the tunnel has waited too long.
     void endLogTransfer();
@@ -138,6 +146,8 @@ public:
     {
         logBusy_ = false;
         logReady_ = false;
+        outBusy_ = false;
+        outArmed_ = 0;
     }
 
 private:
@@ -150,6 +160,8 @@ private:
         kBounceOffset = kTrbOffset + kTrbSlots * 16,           // 4224, the EP0 bounce buffer
         kLogOffset = kBounceOffset + dwc3::kEp0BounceBytes,    // 6272, the console tunnel block
         kLogBytes = 1024,
+        kCommandOffset = kLogOffset + kLogBytes,               // 7296, host -> device commands
+        kCommandBytes = 512,
         kAllocationBytes = 8192,
     };
 
@@ -180,11 +192,15 @@ private:
     uint8_t *bounce_;
     uint8_t *log_;
     uint64_t logPhys_;
+    uint8_t *cmd_;
+    uint64_t cmdPhys_;
     uint32_t eventPos_;
     bool up_;
     bool reset_;
     bool logBusy_;
     bool logReady_;
+    bool outBusy_;
+    uint32_t outArmed_;
 
     LineSink sink_;
     void *sinkContext_;

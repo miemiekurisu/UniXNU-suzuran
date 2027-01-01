@@ -350,7 +350,7 @@ static const struct {
 	{ 0x25000, 1u << 11 }, { 0x27000, 1u << 12 },                                               /* DMA0-1 */
 };
 #define NATIVE_MDSS_BASE        0xfd900000ULL
-#define NATIVE_MDSS_SIZE        0x30000
+#define NATIVE_MDSS_SIZE        0x80000   /* PP0 lives at +0x71000; 0x30000 only covered the pipes */
 #define NATIVE_SSPP_SRC0_ADDR   0x14
 #define NATIVE_SSPP_CURRENT_SRC0_ADDR 0x0A4   /* the address the pipe is scanning, not the staged one */
 #define NATIVE_SSPP_SRC_YSTRIDE 0x24
@@ -1290,4 +1290,60 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		    args->scalarOutputCount, args->structureOutputSize, ret);
 	}
 	return ret;
+}
+
+/*
+ * The USB command channel reaches PP0 through these two (@@pp and @@ppw in NativeUsbDevice).
+ * Both stay quiet until the page-flip path has mapped MDSS.
+ */
+extern "C" void
+native_display_dump_pp(void)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		IOLog("NativeDisplay: pp: MDSS is not mapped\n");
+		return;
+	}
+	volatile uint8_t *base = fb->fMdss;
+	const uint32_t sync = native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC);
+	IOLog("NativeDisplay: pp: tear %u sync 0x%08x (%u clks/line) height %u wrcount %u init %u "
+	    "thresh 0x%08x start %u rd %u line %u int %u auto 0x%08x latch %u us\n",
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_TEAR_CHECK_EN), sync, sync & 0xffff,
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffff,
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_SYNC_WRCOUNT),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_SYNC_THRESH),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_START_POS),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_RD_PTR_IRQ),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffff,
+	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fb->fLatchUS);
+}
+
+extern "C" int
+native_display_pp_write(uint32_t offset, uint32_t value)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		return -1;
+	}
+	switch (offset) {
+	case NATIVE_PP_TEAR_CHECK_EN:
+	case NATIVE_PP_SYNC_CONFIG_VSYNC:
+	case NATIVE_PP_SYNC_CONFIG_HEIGHT:
+	case NATIVE_PP_SYNC_WRCOUNT:
+	case NATIVE_PP_VSYNC_INIT_VAL:
+	case NATIVE_PP_SYNC_THRESH:
+	case NATIVE_PP_START_POS:
+	case NATIVE_PP_RD_PTR_IRQ:
+	case NATIVE_PP_AUTOREFRESH_CONFIG:
+		break;
+	default:	/* INT_COUNT_VAL and LINE_COUNT are read-only counters */
+		return -2;
+	}
+	native_mdss_write(fb->fMdss, NATIVE_PP0_OFF + offset, value);
+	const uint32_t readback = native_mdss_read(fb->fMdss, NATIVE_PP0_OFF + offset);
+	IOLog("NativeDisplay: pp write +0x%02x = %u (0x%08x), reads %u (0x%08x)\n",
+	    offset, value, value, readback, readback);
+	return 0;
 }
