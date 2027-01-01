@@ -425,7 +425,8 @@ bool Controller::configureData(char *line, size_t capacity)
 
 bool Controller::startLogTransfer(uint32_t count)
 {
-    if (!logReady_ || logBusy_ || count == 0 || count > kLogBytes) return false;
+    if (!logReady_ || logBusy_ || count == 0) return false;
+    if (count >= kLogBytes) count = kLogBytes - 1;   // always end on a short packet
     logBusy_ = true;
     if (!startTransfer(kEpDataIn, logPhys_, count, dwc3::kTrbCtlNormal)) {
         logBusy_ = false;

@@ -123,7 +123,10 @@ public:
     bool logReady() const { return logReady_; }
     bool logIdle() const { return !logBusy_; }
     uint8_t *logBuffer() { return log_; }
-    uint32_t logCapacity() const { return kLogBytes; }
+    // One byte short of a whole number of 512-byte packets: a bulk IN transfer only ends on the
+    // host's side when the device sends a short packet, and a chunk of exactly 1024 bytes would
+    // leave the host waiting for the rest of the read it asked for.
+    uint32_t logCapacity() const { return kLogBytes - 1; }
     bool startLogTransfer(uint32_t count);
     void logComplete() { logBusy_ = false; }
     // A host that never reads leaves a bulk IN TRB queued forever; gadget.c retires it with
