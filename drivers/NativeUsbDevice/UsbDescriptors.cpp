@@ -45,7 +45,7 @@ const uint8_t kConfiguration[kConfigurationBytes] = {
     // notification endpoint, interrupt IN
     7, 0x05, 0x81, 0x03,
     kNotifyMaxPacket & 0xff, kNotifyMaxPacket >> 8,
-    10,                  // bInterval
+    kNotifyInterval,     // bInterval
     // interface 1: data
     9, 0x04, kInterfaceData, 0, 2,
     0x0a, 0x00, 0x00,    // CDC data

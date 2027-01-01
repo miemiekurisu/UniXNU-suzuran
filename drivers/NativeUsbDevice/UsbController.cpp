@@ -366,9 +366,17 @@ bool Controller::configureEp(uint8_t endpoint, uint32_t maxPacket, uint32_t type
     // gadget.c:522: DEPCFG param0/param1, with the FIFO number only for an IN endpoint.
     uint32_t param0 = dwc3::kDepCfgEpType(type) | dwc3::kDepCfgMaxPacketSize(maxPacket);
     if (endpoint & 1) param0 |= dwc3::kDepCfgFifoNumber(endpoint >> 1);
-    uint32_t param1 = dwc3::kDepCfgXferCompleteEn | dwc3::kDepCfgXferNotReadyEn |
-                      dwc3::kDepCfgEpNumber(endpoint);
+    // gadget.c:dwc3_gadget_set_ep_config: XferNotReadyEn belongs to EP0/EP1 and to isochronous
+    // endpoints only. On the interrupt IN endpoint the host polls (EP3 here) it fires on every
+    // poll that finds no TRB queued, and the host polls that endpoint as soon as it opens the
+    // port: the resulting event storm kept the device thread so busy that its heartbeat never
+    // ran, which is what silenced the console tunnel the moment a reader attached.
+    uint32_t param1 = dwc3::kDepCfgXferCompleteEn | dwc3::kDepCfgEpNumber(endpoint);
     if (type != dwc3::kDepCmdTypeControl) param1 |= dwc3::kDepCfgXferInProgressEn;
+    if (endpoint <= 1) param1 |= dwc3::kDepCfgXferNotReadyEn;
+    if (type == dwc3::kDepCmdTypeInterrupt) {
+        param1 |= dwc3::kDepCfgBintervalM1(kNotifyInterval - 1);
+    }
 
     int ret = endpointCommand(endpoint, dwc3::kDepCmdSetEpConfig, param0, param1);
     if (ret != 0) {

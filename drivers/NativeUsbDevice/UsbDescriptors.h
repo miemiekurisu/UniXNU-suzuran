@@ -44,6 +44,7 @@ constexpr uint8_t kEpDataIn  = 7;   // 0x83, bulk IN, device -> host
 
 constexpr uint16_t kNotifyMaxPacket = 16;
 constexpr uint16_t kDataMaxPacket   = 512;   // high speed bulk
+constexpr uint8_t  kNotifyInterval  = 10;    // bInterval, in microframes: 64 ms at high speed
 constexpr uint32_t kConfigurationBytes = 67;
 
 // Copies at most `capacity` bytes of the device descriptor and returns how many it wrote.

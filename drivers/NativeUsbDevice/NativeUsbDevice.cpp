@@ -5,7 +5,8 @@
 // The phone's bootloader handed XNU a DWC3 that was already in device mode (fastboot ran on
 // it), with the cable still attached. This service keeps that mode, resets and re-programs the
 // parts a device role needs (event ring, EP0) and answers enumeration, so the host sees a
-// CDC-ACM device: this is the first rung of USB bring-up, not a working serial port yet.
+// CDC-ACM device. Once the host configures it, the same link carries the kernel's own log lines
+// back over the bulk IN pair: a serial console that exists from the first second of boot.
 //
 // Register sequences: repos/android_kernel_sony_msm8994 drivers/usb/dwc3 and
 // drivers/usb/phy/phy-msm-hsusb.c (see Dwc3Regs.h and UsbController.cpp for the citations).
@@ -19,6 +20,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -34,6 +36,10 @@ namespace {
 constexpr uint32_t kQueuedLines = 24;
 constexpr uint32_t kLineBytes = 160;
 constexpr uint32_t kTunnelBytes = 8192;
+constexpr uint64_t kFastBeatNs = 5000000000ull;    // every five seconds for the first three minutes
+constexpr uint64_t kSlowBeatNs = 60000000000ull;   // then once a minute
+constexpr uint64_t kLogHoldNs = 20000000000ull;    // a bulk IN TRB no host collected in twenty seconds
+constexpr uint32_t kSpinLimit = 64;                // event batches before the loop yields
 
 struct PendingLine {
     uint32_t stage;
@@ -227,12 +233,15 @@ void NativeUsbDevice::run()
     }
 
     usb::Event events[8];
-    uint32_t idle = 0;
     bool sawEvent = false;
+    bool sawBulk = false;
     uint32_t stalled = 0;
     uint32_t alive = 0;
-    uint32_t nextBeat = 5000;
-    uint32_t logWait = 0;
+    uint32_t spins = 0;
+    uint32_t eventsSeen = 0;
+    uint64_t lastBeat = 0;
+    uint64_t nextBeatNs = kFastBeatNs;
+    uint64_t logBegan = 0;
     for (;;) {
         if (!controller_.ready()) {
             // Bring-up stopped early. A slow heartbeat still records what the controller looks
@@ -250,7 +259,11 @@ void NativeUsbDevice::run()
             }
             continue;
         }
+        const uint64_t now = mach_absolute_time();
+        if (lastBeat == 0) lastBeat = now;
+
         const uint32_t count = controller_.poll(events, 8);
+        eventsSeen += count;
         if (count != 0 && !sawEvent) {
             sawEvent = true;
             controller_.note(usb::Controller::kStageEnum, "usb: the event ring produced an event");
@@ -264,60 +277,75 @@ void NativeUsbDevice::run()
                 const uint32_t left = controller_.transferRemaining(usb::kEpDataIn);
                 logSent_ += (logInFlight_ > left) ? logInFlight_ - left : 0;
                 logInFlight_ = 0;
-                logWait = 0;
+                logBegan = 0;
                 controller_.logComplete();
+                if (logSent_ != 0 && !sawBulk) {
+                    sawBulk = true;
+                    controller_.note(usb::Controller::kStageEnum, "usb: bulk in completed");
+                }
             }
             ep0_.handle(event);
         }
-        if (controller_.logReady()) {
-            if (controller_.logIdle()) {
-                const uint32_t bytes = drainTunnel(controller_.logBuffer(),
-                                                   controller_.logCapacity());
-                if (bytes != 0) {
-                    if (!controller_.startLogTransfer(bytes)) {
-                        controller_.note(usb::Controller::kStageEnum,
-                                         "usb: the tunnel transfer did not start");
-                    } else {
-                        logInFlight_ = bytes;
-                    }
+        if (controller_.logReady() && controller_.logIdle()) {
+            const uint32_t bytes = drainTunnel(controller_.logBuffer(),
+                                               controller_.logCapacity());
+            if (bytes != 0) {
+                if (controller_.startLogTransfer(bytes)) {
+                    logInFlight_ = bytes;
+                    logBegan = now;
+                } else {
+                    controller_.note(usb::Controller::kStageEnum,
+                                     "usb: the tunnel transfer did not start");
                 }
             }
         }
-        if (count != 0) {
-            idle = 0;
-            continue;
+        if (count == 0) {
+            IOSleep(1);
+        } else if (++spins >= kSpinLimit) {
+            // An endpoint the host polls with no TRB queued can keep the ring non-empty for as
+            // long as the host keeps polling; yielding here keeps this one thread from owning
+            // the CPU, and the beat below no longer depends on the loop ever going quiet.
+            spins = 0;
+            IOSleep(1);
         }
-        IOSleep(1);
-        if (controller_.logReady() && !controller_.logIdle() && ++logWait >= 20000) {
-            // Twenty seconds with the TRB still queued: the host is not reading. Retire it so
-            // the next line starts from the freshest bytes instead of a stale head.
-            controller_.endLogTransfer();
-            logInFlight_ = 0;
-            logWait = 0;
-        }
-        if (++idle >= nextBeat) {
-            // Every five seconds for the first three minutes, then once a minute: the state of
-            // the link (speed and address), the endpoints enabled, and whether the host has
-            // configured us. The first minutes are the ones worth a boot-record line.
-            idle = 0;
+
+        // The heartbeat runs on the clock, not on idleness: an event storm used to keep `count`
+        // non-zero forever, which starved it and left the tunnel silent right after the host
+        // opened the port.
+        uint64_t since = 0;
+        absolutetime_to_nanoseconds(now - lastBeat, &since);
+        if (since >= nextBeatNs) {
+            lastBeat = now;
             alive++;
-            nextBeat = (alive < 36) ? 5000 : 60000;
+            nextBeatNs = (alive < 36) ? kFastBeatNs : kSlowBeatNs;
             IOLog("NativeUsb: alive, dsts %08x dcfg %08x dalepena %08x gevnt %u, configured %u, "
-                  "log busy %u tx %u\n",
+                  "ev %u, log busy %u tx %u\n",
                   controller_.read(dwc3::kDsts), controller_.read(dwc3::kDcfg),
                   controller_.read(dwc3::kDalepena),
                   controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
-                  ep0_.configured() ? 1U : 0U, logInFlight_ ? 1U : 0U, logSent_);
+                  ep0_.configured() ? 1U : 0U, eventsSeen, logInFlight_ ? 1U : 0U, logSent_);
             char line[160];
             snprintf(line, sizeof line,
                      "usb: alive, gsts %08x dsts %08x dcfg %08x dctl %08x dalepena %08x "
-                     "gevnt %u cfg %u tx %u",
+                     "gevnt %u cfg %u ev %u tx %u",
                      controller_.read(dwc3::kGsts), controller_.read(dwc3::kDsts),
                      controller_.read(dwc3::kDcfg), controller_.read(dwc3::kDctl),
                      controller_.read(dwc3::kDalepena),
                      controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
-                     ep0_.configured() ? 1U : 0U, logSent_);
+                     ep0_.configured() ? 1U : 0U, eventsSeen, logSent_);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
+            eventsSeen = 0;
+        }
+        if (controller_.logReady() && !controller_.logIdle() && logBegan != 0) {
+            uint64_t held = 0;
+            absolutetime_to_nanoseconds(now - logBegan, &held);
+            if (held >= kLogHoldNs) {
+                // No host collected the TRB in twenty seconds: retire it so the next line starts
+                // from the freshest bytes instead of a stale head.
+                controller_.endLogTransfer();
+                logInFlight_ = 0;
+                logBegan = 0;
+            }
         }
     }
 }
