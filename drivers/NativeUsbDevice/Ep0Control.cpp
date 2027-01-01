@@ -78,6 +78,7 @@ void Ep0Control::deviceEvent(uint32_t what)
         phase_ = Phase::Setup;
         await_ = Await::Data;
         threeStage_ = false;
+        controller_->forgetDataEndpoints();
         controller_->note(Controller::kStageEnum, "bus reset, address 0");
         controller_->armSetup();
         break;
@@ -91,6 +92,7 @@ void Ep0Control::deviceEvent(uint32_t what)
         break;
     }
     case dwc3::kDeviceEventDisconnect:
+        controller_->forgetDataEndpoints();
         controller_->note(Controller::kStageEnum, "disconnect");
         break;
     default:
@@ -219,9 +221,14 @@ void Ep0Control::standard()
         }
         configuration_ = static_cast<uint8_t>(value_);
         if (configuration_) {
-            // The data endpoints (0x81/0x02/0x83) are declared but stay disabled: the host can
-            // still bind its CDC driver and see the port, and enabling them is the next step.
-            controller_->note(Controller::kStageEnum, "configuration 1, data endpoints still off");
+            // The host has picked the one configuration, so the endpoints it names become
+            // usable here and nowhere earlier: the console tunnel rides the bulk IN pair.
+            char line[160];
+            if (controller_->configureData(line, sizeof line)) {
+                controller_->note(Controller::kStageEnum, line);
+            } else {
+                controller_->note(Controller::kStageEp0, line);
+            }
         } else {
             controller_->note(Controller::kStageEnum, "configuration 0");
         }

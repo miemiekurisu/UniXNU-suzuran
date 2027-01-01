@@ -25,6 +25,7 @@
 
 #include "Ep0Control.h"
 #include "UsbController.h"
+#include "UsbDescriptors.h"
 
 extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __attribute__((weak));
 
@@ -32,18 +33,39 @@ namespace {
 
 constexpr uint32_t kQueuedLines = 24;
 constexpr uint32_t kLineBytes = 160;
+constexpr uint32_t kTunnelBytes = 8192;
 
 struct PendingLine {
     uint32_t stage;
     char text[kLineBytes];
 };
 
+// Every line has two destinations: NativeSdhci's boot-record ring, which survives a stop, and
+// the console tunnel, which only moves while the host has the serial port open. One lock covers
+// both because every producer already takes it.
 struct BootQueue {
     IOLock *lock;
     PendingLine lines[kQueuedLines];
     uint32_t head;    // next line the device thread appends
     uint32_t tail;    // next line the reporter retires
+    uint8_t tunnel[kTunnelBytes];
+    uint32_t tunnelHead;   // bytes ever appended
+    uint32_t tunnelTail;   // bytes ever drained by the USB thread
 };
+
+void tunnelAppend(BootQueue *queue, const char *text)
+{
+    uint32_t length = static_cast<uint32_t>(strlen(text));
+    if (length + 2 > kTunnelBytes) length = kTunnelBytes - 2;
+    while (queue->tunnelHead - queue->tunnelTail + length + 2 > kTunnelBytes) queue->tunnelTail++;
+    for (uint32_t i = 0; i < length; i++) {
+        queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = static_cast<uint8_t>(text[i]);
+    }
+    // A raw serial reader has no line discipline to turn LF into CRLF, and \r\n is what every
+    // terminal that attaches to /dev/cu.usbmodem expects.
+    queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = '\r';
+    queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = '\n';
+}
 
 void queueLine(void *context, uint32_t stage, const char *text)
 {
@@ -55,6 +77,7 @@ void queueLine(void *context, uint32_t stage, const char *text)
     line.stage = stage;
     strlcpy(line.text, text, sizeof line.text);
     queue->head++;
+    tunnelAppend(queue, text);
     IOLockUnlock(queue->lock);
 }
 
@@ -101,10 +124,15 @@ public:
 
 private:
     void run();
+    // Copies what the tunnel holds into the block the core reads from, oldest bytes first.
+    // Returns how many were copied.
+    uint32_t drainTunnel(uint8_t *out, uint32_t capacity);
 
     usb::Controller controller_;
     usb::Ep0Control ep0_;
     BootQueue queue_ = {};
+    uint32_t logInFlight_ = 0;   // bytes handed to the core and not yet completed
+    uint32_t logSent_ = 0;       // bytes the host actually collected
 };
 OSDefineMetaClassAndStructors(NativeUsbDevice, IOService)
 
@@ -156,6 +184,25 @@ void NativeUsbDevice::usbMain(void *self, wait_result_t)
     static_cast<NativeUsbDevice *>(self)->run();
 }
 
+uint32_t NativeUsbDevice::drainTunnel(uint8_t *out, uint32_t capacity)
+{
+    if (!out || !capacity) return 0;
+    IOLock *lock = queue_.lock;
+    if (!lock) return 0;
+    IOLockLock(lock);
+    uint32_t count = queue_.tunnelHead - queue_.tunnelTail;
+    if (count > capacity) {
+        // The host fell behind: the newest bytes are the ones worth reading.
+        queue_.tunnelTail += count - capacity;
+        count = capacity;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        out[i] = queue_.tunnel[queue_.tunnelTail++ % kTunnelBytes];
+    }
+    IOLockUnlock(lock);
+    return count;
+}
+
 void NativeUsbDevice::run()
 {
     // The rest of the platform is still coming up; a second also lets the previous console
@@ -185,6 +232,7 @@ void NativeUsbDevice::run()
     uint32_t stalled = 0;
     uint32_t alive = 0;
     uint32_t nextBeat = 5000;
+    uint32_t logWait = 0;
     for (;;) {
         if (!controller_.ready()) {
             // Bring-up stopped early. A slow heartbeat still records what the controller looks
@@ -207,12 +255,46 @@ void NativeUsbDevice::run()
             sawEvent = true;
             controller_.note(usb::Controller::kStageEnum, "usb: the event ring produced an event");
         }
-        for (uint32_t i = 0; i < count; i++) ep0_.handle(events[i]);
+        for (uint32_t i = 0; i < count; i++) {
+            const usb::Event &event = events[i];
+            // Ep0Control drops every endpoint above 1, so the bulk IN completion that frees the
+            // console buffer is retired here.
+            if (!event.device && event.endpoint == usb::kEpDataIn &&
+                event.endpointEvent == dwc3::kDepEvtXferComplete) {
+                const uint32_t left = controller_.transferRemaining(usb::kEpDataIn);
+                logSent_ += (logInFlight_ > left) ? logInFlight_ - left : 0;
+                logInFlight_ = 0;
+                logWait = 0;
+                controller_.logComplete();
+            }
+            ep0_.handle(event);
+        }
+        if (controller_.logReady()) {
+            if (controller_.logIdle()) {
+                const uint32_t bytes = drainTunnel(controller_.logBuffer(),
+                                                   controller_.logCapacity());
+                if (bytes != 0) {
+                    if (!controller_.startLogTransfer(bytes)) {
+                        controller_.note(usb::Controller::kStageEnum,
+                                         "usb: the tunnel transfer did not start");
+                    } else {
+                        logInFlight_ = bytes;
+                    }
+                }
+            }
+        }
         if (count != 0) {
             idle = 0;
             continue;
         }
         IOSleep(1);
+        if (controller_.logReady() && !controller_.logIdle() && ++logWait >= 20000) {
+            // Twenty seconds with the TRB still queued: the host is not reading. Retire it so
+            // the next line starts from the freshest bytes instead of a stale head.
+            controller_.endLogTransfer();
+            logInFlight_ = 0;
+            logWait = 0;
+        }
         if (++idle >= nextBeat) {
             // Every five seconds for the first three minutes, then once a minute: the state of
             // the link (speed and address), the endpoints enabled, and whether the host has
@@ -220,20 +302,21 @@ void NativeUsbDevice::run()
             idle = 0;
             alive++;
             nextBeat = (alive < 36) ? 5000 : 60000;
-            IOLog("NativeUsb: alive, dsts %08x dcfg %08x dalepena %08x gevnt %u, configured %u\n",
+            IOLog("NativeUsb: alive, dsts %08x dcfg %08x dalepena %08x gevnt %u, configured %u, "
+                  "log busy %u tx %u\n",
                   controller_.read(dwc3::kDsts), controller_.read(dwc3::kDcfg),
                   controller_.read(dwc3::kDalepena),
                   controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
-                  ep0_.configured() ? 1U : 0U);
+                  ep0_.configured() ? 1U : 0U, logInFlight_ ? 1U : 0U, logSent_);
             char line[160];
             snprintf(line, sizeof line,
                      "usb: alive, gsts %08x dsts %08x dcfg %08x dctl %08x dalepena %08x "
-                     "gevnt %u cfg %u",
+                     "gevnt %u cfg %u tx %u",
                      controller_.read(dwc3::kGsts), controller_.read(dwc3::kDsts),
                      controller_.read(dwc3::kDcfg), controller_.read(dwc3::kDctl),
                      controller_.read(dwc3::kDalepena),
                      controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
-                     ep0_.configured() ? 1U : 0U);
+                     ep0_.configured() ? 1U : 0U, logSent_);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
         }
     }

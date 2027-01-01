@@ -115,11 +115,38 @@ public:
     // retried by the caller until the storage stack answers.
     void note(uint32_t stage, const char *text);
 
+    // Enables the CDC data endpoints the configuration descriptor declares. The host only names
+    // them by picking configuration 1, so this runs on SET_CONFIGURATION and not before it.
+    bool configureData(char *line, size_t capacity);
+    // The console tunnel: one bulk IN transfer at a time out of a buffer the core can read. The
+    // caller copies a chunk in, starts it, and waits for logComplete() from the event loop.
+    bool logReady() const { return logReady_; }
+    bool logIdle() const { return !logBusy_; }
+    uint8_t *logBuffer() { return log_; }
+    uint32_t logCapacity() const { return kLogBytes; }
+    bool startLogTransfer(uint32_t count);
+    void logComplete() { logBusy_ = false; }
+    // A host that never reads leaves a bulk IN TRB queued forever; gadget.c retires it with
+    // ENDTRANSFER, and so does this driver when the tunnel has waited too long.
+    void endLogTransfer();
+    // A bus reset takes the endpoints back to their reset state (no DEPCFG, no resources), so
+    // the next SET_CONFIGURATION has to run configureData() again.
+    void forgetDataEndpoints()
+    {
+        logBusy_ = false;
+        logReady_ = false;
+    }
+
 private:
     enum : uint32_t {
         kEventOffset = 0,
         kTrbOffset = dwc3::kEventBufferBytes,   // 4096, 16-byte aligned
-        kBounceOffset = kTrbOffset + 64,        // 4160, the EP0 bounce buffer
+        // One 16-byte TRB per physical endpoint: the data endpoints are 3, 4 and 7, so the pool
+        // has to reach slot 7 even though only slots 0 and 1 are used during enumeration.
+        kTrbSlots = 8,
+        kBounceOffset = kTrbOffset + kTrbSlots * 16,           // 4224, the EP0 bounce buffer
+        kLogOffset = kBounceOffset + dwc3::kEp0BounceBytes,    // 6272, the console tunnel block
+        kLogBytes = 1024,
         kAllocationBytes = 8192,
     };
 
@@ -148,9 +175,13 @@ private:
     uint8_t *events_;
     uint8_t *trbs_;
     uint8_t *bounce_;
+    uint8_t *log_;
+    uint64_t logPhys_;
     uint32_t eventPos_;
     bool up_;
     bool reset_;
+    bool logBusy_;
+    bool logReady_;
 
     LineSink sink_;
     void *sinkContext_;

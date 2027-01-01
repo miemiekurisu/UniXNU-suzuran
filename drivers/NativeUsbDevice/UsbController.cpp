@@ -7,6 +7,7 @@
 #include <libkern/libkern.h>
 
 #include "UsbController.h"
+#include "UsbDescriptors.h"
 
 namespace usb {
 namespace {
@@ -76,8 +77,8 @@ void Window::write(uint32_t offset, uint32_t value)
 // ---------------------------------------------------------------------------
 Controller::Controller()
     : memory_(nullptr), buffer_(nullptr), bufferPhys_(0), events_(nullptr), trbs_(nullptr),
-      bounce_(nullptr), eventPos_(0), up_(false), reset_(false), sink_(nullptr),
-      sinkContext_(nullptr)
+      bounce_(nullptr), log_(nullptr), logPhys_(0), eventPos_(0), up_(false), reset_(false),
+      logBusy_(false), logReady_(false), sink_(nullptr), sinkContext_(nullptr)
 {
 }
 
@@ -140,6 +141,8 @@ bool Controller::allocate()
     events_ = buffer_ + kEventOffset;
     trbs_ = buffer_ + kTrbOffset;
     bounce_ = buffer_ + kBounceOffset;
+    log_ = buffer_ + kLogOffset;
+    logPhys_ = bufferPhys_ + kLogOffset;
     eventPos_ = 0;
     return true;
 }
@@ -385,6 +388,59 @@ bool Controller::configureEp(uint8_t endpoint, uint32_t maxPacket, uint32_t type
 bool Controller::armSetup()
 {
     return startTransfer(0, bouncePhys(), 8, dwc3::kTrbCtlControlSetup);
+}
+
+bool Controller::configureData(char *line, size_t capacity)
+{
+    if (logReady_) return true;
+    // gadget.c:888 __dwc3_gadget_ep_enable for every endpoint the configuration names, in the
+    // order the descriptor lists them. DEPSTARTCFG already ran for ep0, and gadget.c:564 skips
+    // it for anything else, so these only need DEPCFG plus their transfer resource.
+    struct {
+        uint8_t endpoint;
+        uint32_t maxPacket;
+        uint32_t type;
+    } const endpoints[] = {
+        {kEpNotify, kNotifyMaxPacket, dwc3::kDepCmdTypeInterrupt},
+        {kEpDataOut, kDataMaxPacket, dwc3::kDepCmdTypeBulk},
+        {kEpDataIn, kDataMaxPacket, dwc3::kDepCmdTypeBulk},
+    };
+    for (uint32_t i = 0; i < sizeof endpoints / sizeof endpoints[0]; i++) {
+        if (!configureEp(endpoints[i].endpoint, endpoints[i].maxPacket, endpoints[i].type, false,
+                         line, capacity)) {
+            return false;
+        }
+    }
+    // A bulk IN endpoint can only move data through a TX FIFO, and which FIFOs exist is the
+    // bootloader's choice, not ours: the numbers go in the record so a transfer that never
+    // completes can be told apart from an endpoint that was never wired up.
+    snprintf(line, capacity,
+             "usb: data endpoints on, dalepena %08x tx0 %08x tx1 %08x tx2 %08x tx3 %08x rx0 %08x",
+             core_.read(dwc3::kDalepena), core_.read(dwc3::kGtxFifoSiz(0)),
+             core_.read(dwc3::kGtxFifoSiz(1)), core_.read(dwc3::kGtxFifoSiz(2)),
+             core_.read(dwc3::kGtxFifoSiz(3)), core_.read(dwc3::kGrxFifoSiz(0)));
+    logReady_ = true;
+    return true;
+}
+
+bool Controller::startLogTransfer(uint32_t count)
+{
+    if (!logReady_ || logBusy_ || count == 0 || count > kLogBytes) return false;
+    logBusy_ = true;
+    if (!startTransfer(kEpDataIn, logPhys_, count, dwc3::kTrbCtlNormal)) {
+        logBusy_ = false;
+        return false;
+    }
+    return true;
+}
+
+void Controller::endLogTransfer()
+{
+    if (!logBusy_) return;
+    // gadget.c: dwc3_stop_active_transfer uses ENDTRANSFER with the force bit clear and then
+    // waits for the command; a bulk IN TRB the host never asked for is retired the same way.
+    endpointCommand(kEpDataIn, dwc3::kDepCmdEndTransfer, 0);
+    logBusy_ = false;
 }
 
 bool Controller::bringUp()
