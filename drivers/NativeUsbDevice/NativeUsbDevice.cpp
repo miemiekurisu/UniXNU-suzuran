@@ -36,6 +36,8 @@ extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __att
 extern "C" void native_display_dump_pp(void) __attribute__((weak));
 extern "C" int native_display_pp_write(uint32_t offset, uint32_t value) __attribute__((weak));
 extern "C" int native_display_set_latch(int32_t microseconds, int32_t mode) __attribute__((weak));
+extern "C" int native_display_mdss_write(uint32_t offset, uint32_t value) __attribute__((weak));
+extern "C" int native_display_mdp_settings(uint32_t aosp) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -585,7 +587,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | mdw <off> <val> | mdpset <0|1> | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -627,6 +629,25 @@ void NativeUsbDevice::handleCommand(char *line)
             }
         } else {
             reply("@@ fb: usage: @@fb [show|latch <us>|mode <bits>]\r\n");
+        }
+    } else if (strcmp(command, "mdw") == 0) {
+        uint32_t offset = 0, value = 0;
+        char *a = nextToken(&cursor), *b = nextToken(&cursor);
+        if (!parseHex(a, &offset) || !parseHex(b, &value)) {
+            reply("@@ mdw: usage: @@mdw <mdss offset> <value>\r\n");
+        } else if (native_display_mdss_write == nullptr) {
+            reply("@@ mdw: NativeDisplay is not loaded\r\n");
+        } else {
+            reply("@@ mdw +0x%x = 0x%x -> %d\r\n", offset, value, native_display_mdss_write(offset, value));
+        }
+    } else if (strcmp(command, "mdpset") == 0) {
+        uint32_t aosp = 0;
+        if (!parseHex(nextToken(&cursor), &aosp)) {
+            reply("@@ mdpset: usage: @@mdpset <0 twrp | 1 aosp>\r\n");
+        } else if (native_display_mdp_settings == nullptr) {
+            reply("@@ mdpset: NativeDisplay is not loaded\r\n");
+        } else {
+            reply("@@ mdpset %u -> %d\r\n", aosp, native_display_mdp_settings(aosp));
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;

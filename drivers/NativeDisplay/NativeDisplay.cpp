@@ -1512,3 +1512,54 @@ native_display_set_latch(int32_t microseconds, int32_t mode)
 	    fb->fLatchUS, fb->fLatchMode, fb->fLatchBreak, fb->fLatchWaits, fb->fLatchTimeouts);
 	return 0;
 }
+
+/*
+ * @@mdw <mdss offset> <value>: any register in the mapped 512 KiB of MDSS, and the readback.
+ * @@mdpset <0|1>: the MDP AXI memory-type/QoS pairs. msm8994-mdss.dtsi gives sumire
+ * 0x0117c 0x5555 and 0x01184 0xc000ff00; the table this loader inherited from the suzuran
+ * bring-up writes 0xffff and 0xff00 there. Those nibbles pick the AXI memory type the pipe's
+ * reads and writes use, so a mismatch with the CPU's mapping can hand the pipe stale lines -
+ * worth a live A/B before blaming the tear check for the snow. Values from
+ * msm8994-mdss.dtsi:qcom,mdp-settings and loader-v34-sumire.c:top_regs.
+ */
+static const struct {
+	uint32_t off, aosp, twrp;
+} native_mdp_memtype[] = {
+	{ 0x0117c, 0x00005555, 0x0000ffff },
+	{ 0x01184, 0xc000ff00, 0x0000ff00 },
+	{ 0x011e4, 0x00000000, 0x00000000 },
+};
+
+extern "C" int
+native_display_mdss_write(uint32_t offset, uint32_t value)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		return -1;
+	}
+	if ((offset & 3) != 0 || offset >= NATIVE_MDSS_SIZE) {
+		return -2;
+	}
+	native_mdss_write(fb->fMdss, offset, value);
+	IOLog("NativeDisplay: mdss write +0x%05x = 0x%08x, reads 0x%08x\n",
+	    offset, value, native_mdss_read(fb->fMdss, offset));
+	return 0;
+}
+
+extern "C" int
+native_display_mdp_settings(uint32_t aosp)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < sizeof native_mdp_memtype / sizeof native_mdp_memtype[0]; i++) {
+		const uint32_t want = aosp ? native_mdp_memtype[i].aosp : native_mdp_memtype[i].twrp;
+		const uint32_t had = native_mdss_read(fb->fMdss, native_mdp_memtype[i].off);
+		native_mdss_write(fb->fMdss, native_mdp_memtype[i].off, want);
+		IOLog("NativeDisplay: mdpset %s +0x%05x 0x%08x -> 0x%08x (reads 0x%08x)\n",
+		    aosp ? "aosp" : "twrp", native_mdp_memtype[i].off, had, want,
+		    native_mdss_read(fb->fMdss, native_mdp_memtype[i].off));
+	}
+	return 0;
+}

@@ -83,3 +83,32 @@ python3 tools/phone/usb-cmd.py '@@fb mode 8'      # timed wait only (the v55 beh
 
 v56 changes no boot image. `fastboot boot` v55 or v54 again, or stay on v56 and use
 `@@fb mode 8` to get exactly the v55 wait back without rebooting.
+
+## Two more knobs, because the MDP's AXI attributes are also board data
+
+`msm8994-mdss.dtsi:qcom,mdp-settings` (the node sumire gets through `msm8994-mtp.dtsi`)
+writes twelve MDP registers at init; `mdss_mdp.c:mdss_hw_init()` applies them right after
+`mdss_hw_rev_init()`. Four bits per client choose the AXI memory type the pipe's reads and
+writes use. The table this loader inherited from the suzuran bring-up disagrees with sumire's
+own DTS in two of them:
+
+```
+offset    sumire (msm8994-mdss.dtsi)   loader (top_regs, from suzuran)
+0x0117c   0x00005555                   0x0000ffff
+0x01184   0xc000ff00                   0x0000ff00
+0x011e4   0x00000000                   never written
+```
+
+If the pipe fetches with an attribute that does not match how the CPU mapped the same memory,
+it can read stale lines no matter how well the flip is synchronised - so this is worth ruling
+out before attributing the remaining snow to the tear check. Both are reachable live:
+
+```
+python3 tools/phone/usb-cmd.py '@@mdpset 1'      # sumire's own DTS values
+python3 tools/phone/usb-cmd.py '@@mdpset 0'      # back to the loader's
+python3 tools/phone/usb-cmd.py '@@mdw 0x117c 0x5555'
+python3 tools/phone/usb-cmd.py '@@md 0xfd90117c 4'   # read it back
+```
+
+`@@mdw` writes any word inside the 512 KiB of MDSS that `flipTo()` has already mapped and
+prints the readback; `@@md` already reads any address in the command windows.
