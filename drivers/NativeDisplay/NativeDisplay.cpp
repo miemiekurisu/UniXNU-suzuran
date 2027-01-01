@@ -177,8 +177,20 @@ public:
 	uint64_t      fLatchWaits;
 	uint64_t      fLatchTimeouts;
 
+	/*
+	 * lumiafb_scale: the panel's own pipe scales the canvas instead of the CPU (QSEED, see pipeGeometry).
+	 * 0 is the software scale in presentFitted (v56 and before), 1 lays the canvas out 1:1 and lets the
+	 * pipe upscale it - 4.0 MB of writes a frame instead of 8.3 MB.  Switchable with @@scale.
+	 */
+	uint32_t      fScaleMode;
+	uint32_t      fScaleSrcW, fScaleSrcH, fScaleStride;
+	uint32_t      fScaleOutW, fScaleOutH, fScaleOutX, fScaleOutY;
+	bool          fScaleFrame;    /* the frame being presented is one layer holding the whole canvas */
+	uint64_t      fScaleCopies, fScaleSpent, fScaleSkipped;
+
 	void probeFlip();
 	void flipTo(int which);
+	void pipeGeometry();
 	uint32_t panelBack();
 	void panelReady(uint32_t id, uint32_t screen);
 
@@ -269,6 +281,26 @@ AppleCLCD::start(IOService *provider)
 		}
 		fFitX = (fWidth - fFitW) / 2;
 		fFitY = (fHeight - fFitH) / 2;
+	}
+	fScaleSrcW = fLogicalW;
+	fScaleSrcH = fLogicalH;
+	fScaleStride = fLogicalW * 4;
+	fScaleOutW = fFitW;
+	fScaleOutH = fFitH;
+	fScaleOutX = fFitX;
+	fScaleOutY = fFitY;
+	{
+		uint32_t scale = 0;
+		PE_parse_boot_argn("lumiafb_scale", &scale, sizeof(scale));
+		/*
+		 * Only when the canvas is the whole panel's shape (it is: 750x1334 and 1080x1920 are both
+		 * 16:9) and the packed canvas fits inside the panel buffer. Anything else keeps the CPU
+		 * scale, which handles layers of any rectangle.
+		 */
+		if (scale == 1 && fFit && fScaleOutW != 0 && fScaleOutH != 0 &&
+		    (uint64_t)fScaleStride * fScaleSrcH <= (uint64_t)fRowBytes * fHeight) {
+			fScaleMode = 1;
+		}
 	}
 	fLock = IOLockAlloc();
 	fPresentLock = IOLockAlloc();
@@ -361,6 +393,25 @@ static const struct {
 #define NATIVE_SSPP_SRC_SIZE    0x00          /* height in the high half, width in the low one */
 #define NATIVE_SSPP_SRC_XY      0x08
 #define NATIVE_SSPP_SRC_FORMAT  0x30
+#define NATIVE_SSPP_SRC_IMG_SIZE 0x04        /* the whole buffer, for the fetch window */
+#define NATIVE_SSPP_OUT_SIZE    0x0C         /* the scaled destination rectangle */
+#define NATIVE_SSPP_OUT_XY      0x10
+#define NATIVE_SSPP_SRC_OP_MODE 0x38
+#define NATIVE_SSPP_SCALE_CONFIG 0x204       /* QSEED: bit0 x, bit1 y, filters at 8/10/12/16/18 */
+#define NATIVE_SSPP_SCALE_PHASE_STEP_X 0x210
+#define NATIVE_SSPP_SCALE_PHASE_STEP_Y 0x214
+#define NATIVE_SSPP_SCALE_INIT_PHASE_X 0x220
+#define NATIVE_SSPP_SCALE_INIT_PHASE_Y 0x224
+#define NATIVE_PHASE_STEP_SHIFT 21           /* drv/video/msm/mdss/mdss_mdp.h: PHASE_STEP_SHIFT */
+/* bilinear on every colour plane QSEED has (mdss_mdp_pp.c sets 8/12/16 for VIG, 8/10/16/18 for RGB) */
+#define NATIVE_SCALE_BILINEAR   0x00050503u
+
+/* mdss_mdp_util.c:mdss_mdp_calc_phase_step(): one destination pixel steps this far into the source */
+static uint32_t
+native_phase_step(uint32_t src, uint32_t dst)
+{
+	return (uint32_t)((((uint64_t)1 << NATIVE_PHASE_STEP_SHIFT) * src) / dst);
+}
 #define NATIVE_PP0_OFF          0x71000       /* the pingpong the loader paired with CTL0/MIXER0 */
 #define NATIVE_PP_TEAR_CHECK_EN 0x00
 #define NATIVE_PP_SYNC_CONFIG_VSYNC 0x04
@@ -401,10 +452,10 @@ AppleCLCD::probeFlip()
 	fLatchUS = 20000;
 	PE_parse_boot_argn("lumiafb_latch", &fLatchUS, sizeof(fLatchUS));
 	/* 0 means all four: whichever of the counters moves first wins. */
-	fLatchMode = 0xF;
+	fLatchMode = 0x1F;
 	PE_parse_boot_argn("lumiafb_latchmode", &fLatchMode, sizeof(fLatchMode));
 	if (fLatchMode == 0) {
-		fLatchMode = 0xF;
+		fLatchMode = 0x1F;
 	}
 	fCpuFlip = on == 2;
 	if (on == 0 || fSurface == NULL) {
@@ -471,6 +522,13 @@ AppleCLCD::probeFlip()
 		native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
 	} else {
 		IOLog("NativeDisplay: flip: pipe stride %u matches the panel rows\n", pipeStride);
+	}
+	if (fScaleMode != 0) {
+		pipeGeometry();
+		IOLog("NativeDisplay: scale: the pipe takes the canvas %ux%u (stride %u) to %ux%u at %u,%u, "
+		    "phase step %u/%u (QSEED bilinear)\n", fScaleSrcW, fScaleSrcH, fScaleStride, fScaleOutW,
+		    fScaleOutH, fScaleOutX, fScaleOutY, native_phase_step(fScaleSrcW, fScaleOutW),
+		    native_phase_step(fScaleSrcH, fScaleOutH));
 	}
 	fFlipLock = IOLockAlloc();
 	if (fFlipLock == NULL) {
@@ -701,6 +759,44 @@ AppleCLCD::probeFlip()
 	}
 }
 
+/*
+ * The panel's pipe, laid out for what this driver writes.  Without lumiafb_scale that is the panel
+ * buffer at fRowBytes, 1:1, exactly what the bootloader left.  With it the source rectangle is the
+ * canvas packed at fScaleStride and the pipe's own scaler (QSEED: SCALE_CONFIG + phase steps, the same
+ * block for VIG and RGB pipes on this MDP, mdss_mdp_pp.c:mdss_mdp_set_scale) upscales it to the fitted
+ * rectangle, so the CPU never touches the 1080x1920 output.
+ *
+ * The step is one destination pixel in source coordinates, 21.21 fixed point: 750 -> 1079 gives
+ * 1456k, i.e. 1.44 source pixels a destination pixel, and the hardware interpolates bilinearly.
+ */
+void
+AppleCLCD::pipeGeometry()
+{
+	const uint32_t srcW = fScaleMode ? fScaleSrcW : fWidth;
+	const uint32_t srcH = fScaleMode ? fScaleSrcH : fHeight;
+	const uint32_t stride = fScaleMode ? fScaleStride : fRowBytes;
+	const uint32_t outW = fScaleMode ? fScaleOutW : fWidth;
+	const uint32_t outH = fScaleMode ? fScaleOutH : fHeight;
+	const uint32_t outX = fScaleMode ? fScaleOutX : 0;
+	const uint32_t outY = fScaleMode ? fScaleOutY : 0;
+
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_SIZE, (srcH << 16) | srcW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_IMG_SIZE, (srcH << 16) | srcW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_XY, 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_OUT_SIZE, (outH << 16) | outW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_OUT_XY, (outY << 16) | outX);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE,
+	    (native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff0000u) | (stride & 0xffff));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_CONFIG, fScaleMode ? NATIVE_SCALE_BILINEAR : 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_PHASE_STEP_X,
+	    fScaleMode ? native_phase_step(srcW, outW) : (1u << NATIVE_PHASE_STEP_SHIFT));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_PHASE_STEP_Y,
+	    fScaleMode ? native_phase_step(srcH, outH) : (1u << NATIVE_PHASE_STEP_SHIFT));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_INIT_PHASE_X, 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_INIT_PHASE_Y, 0);
+	native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
+}
+
 void
 AppleCLCD::flipTo(int which)
 {
@@ -739,25 +835,44 @@ AppleCLCD::flipTo(int which)
 		const uint32_t line0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
 		const uint32_t int0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
 		uint64_t began = mach_absolute_time();
-		bool sawOld = false;
+		bool sawOld = false, leftWindow = false;
 		uint32_t broke = 0;
-		for (uint32_t waited = 0; waited < fLatchUS && broke == 0; waited += 100) {
+		for (uint32_t waited = 0; waited < fLatchUS && broke == 0; waited += 50) {
 			const uint32_t cur = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR);
 			const uint32_t line = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
 			const uint32_t intc = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
-			const uint32_t lineRun = line >= line0 ? line - line0 : (span - line0) + line;
-			const uint32_t intRun = intc >= int0 ? intc - int0 : (span - int0) + intc;
+			/*
+			 * 16-bit modular differences. The counters are 16 bit and wrap wherever the bootloader
+			 * left them (at vtotal, or at 0xfff0 with the TE default), so a difference that ignores
+			 * the wrap point is the only one right for all of them. v56 scaled it by
+			 * SYNC_CONFIG_HEIGHT - VSYNC_INIT_VAL instead, which reports a wrap as some 63000 lines
+			 * and ends the wait on the first sample past it - a flip that never waited at all.
+			 */
+			const uint32_t lineRun = (uint32_t)(uint16_t)(line - line0);
+			const uint32_t intRun = (uint32_t)(uint16_t)(intc - int0);
+			/*
+			 * The other reading of "a boundary passed": the counter came back to its own start
+			 * value. TE resets it there when the tear check is locked to the panel's TE pin, and a
+			 * free-running counter passes it once a frame, so this holds without knowing the wrap
+			 * point. It has to leave the window first, or a frozen counter would end every wait.
+			 */
+			const int32_t near = (int32_t)(int16_t)(intc - init);
 			if (old != 0 && cur == old) {
 				sawOld = true;
 			}
-			if ((fLatchMode & 2) && lineRun >= frame) {
+			if ((fLatchMode & 0x10) != 0 && leftWindow && near >= -24 && near <= 24) {
+				broke = 0x10;
+			} else if ((fLatchMode & 2) && lineRun >= frame) {
 				broke = 2;
 			} else if ((fLatchMode & 1) && intRun >= frame) {
 				broke = 1;
 			} else if ((fLatchMode & 4) && sawOld && cur == s->gpuPhys) {
 				broke = 4;
 			}
-			IODelay(100);
+			if (near < -96 || near > 96) {
+				leftWindow = true;
+			}
+			IODelay(50);
 		}
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -774,6 +889,7 @@ AppleCLCD::flipTo(int which)
 			    fLatchWaits,
 			    broke == 1 ? "int crossed a frame" : broke == 2 ? "line crossed a frame" :
 			    broke == 4 ? "address followed the pipe" : broke == 8 ? "waited a frame blindly" :
+			    broke == 0x10 ? "int came back to its start" :
 			    "NOTHING MOVED",
 			    ns / 1000,
 			    int0, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu,
@@ -1028,6 +1144,17 @@ AppleCLCD::present(const uint8_t *rec)
 {
 	uint32_t mask = get32(rec, 0x104);
 
+	if (fScaleMode != 0) {
+		/* The pipe was programmed for exactly one layer holding the whole canvas: count them. */
+		uint32_t shown = 0;
+		for (uint32_t layer = 0; layer < NATIVE_FB_LAYERS; layer++) {
+			uint32_t id = get32(rec, 0x54 + 4 * layer);
+			if ((mask & (1u << layer)) != 0 && id != 0 && (fSurface == NULL || id != fSurface->id)) {
+				shown++;
+			}
+		}
+		fScaleFrame = shown == 1;
+	}
 
 	if (!fConsolePaused) {
 		int keep = 0;
@@ -1152,7 +1279,7 @@ AppleCLCD::present(const uint8_t *rec)
 	 * The bars around the fitted canvas belong to no layer: clear them on every presented frame, so
 	 * kernel console text written there (other CPUs, the time before the first frame) never lingers.
 	 */
-	if (clearBars) {
+	if (clearBars && fScaleMode == 0) {
 		for (uint32_t y = 0; y < fHeight; y++) {
 			uint8_t *row = (uint8_t *)(fDrawPixels + (uint64_t)y * fRowBytes);
 			if (y < fFitY || y >= fFitY + fFitH) {
@@ -1174,6 +1301,35 @@ void
 AppleCLCD::presentFitted(NativeSurface *s, uintptr_t src, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
     int32_t w, int32_t h)
 {
+	/*
+	 * lumiafb_scale=1: lay the canvas out 1:1, packed, and let the panel's pipe upscale it (pipeGeometry).
+	 * 4.0 MB of write-combined stores a frame instead of the 8.3 MB the fitted scale below writes, and
+	 * no per-column picking. A frame that is not one full-canvas layer is left on screen rather than
+	 * mixed into the packed layout, which the pipe could only read as garbage.
+	 */
+	if (fScaleMode != 0) {
+		if (!fScaleFrame || sx != 0 || sy != 0 || w < (int32_t)fScaleSrcW || h < (int32_t)fScaleSrcH ||
+		    (s->bytesPerElement != 0 && s->bytesPerElement != 4) || s->elementWidth != 1 ||
+		    s->elementHeight != 1 || s->memory == NULL || src == 0 ||
+		    (uint64_t)s->offset + (uint64_t)fScaleSrcH * s->bytesPerRow > s->memory->getLength()) {
+			fScaleSkipped++;
+			return;
+		}
+		uint64_t began = mach_absolute_time();
+		uint8_t *dst = (uint8_t *)fDrawPixels;
+		for (uint32_t y = 0; y < fScaleSrcH; y++) {
+			memcpy(dst + (uint64_t)y * fScaleStride,
+			    (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow), (size_t)fScaleStride);
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		fScaleSpent += ns;
+		if (++fScaleCopies <= 3 || (fScaleCopies % 300) == 0) {
+			IOLog("NativeDisplay: %llu canvas copies, %llu us each (the pipe scales; %llu frames left out)\n",
+			    fScaleCopies, fScaleSpent / 1000 / fScaleCopies, fScaleSkipped);
+		}
+		return;
+	}
 	static int32_t cols[4096];      /* surface column per framebuffer column, -1 = not this layer */
 	static uint32_t row[4096];      /* one surface row, read whole */
 	static uint32_t outrow[4096];   /* one framebuffer row, assembled in cached memory */
@@ -1506,11 +1662,82 @@ native_display_set_latch(int32_t microseconds, int32_t mode)
 		fb->fLatchUS = (uint32_t)microseconds;
 	}
 	if (mode >= 0) {
-		fb->fLatchMode = mode != 0 ? (uint32_t)mode : 0xFu;
+		fb->fLatchMode = mode != 0 ? (uint32_t)mode : 0x1Fu;
 	}
 	IOLog("NativeDisplay: latch %u us, mode 0x%x, last break 0x%x, %llu waits %llu timeouts\n",
 	    fb->fLatchUS, fb->fLatchMode, fb->fLatchBreak, fb->fLatchWaits, fb->fLatchTimeouts);
 	return 0;
+}
+
+/*
+ * @@scale <0|1>: the CPU's fitted scale or the pipe's own. Reprogramming the pipe live is one flush, so
+ * the A/B costs a command, not a boot: 2.5 minutes of iOS boot is a bad price for a register experiment.
+ */
+extern "C" int
+native_display_set_scale(int32_t mode)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL || fb->fPipeOff == 0) {
+		return -1;
+	}
+	if (mode >= 0) {
+		fb->fScaleMode = (mode != 0) ? 1u : 0u;
+		fb->fScaleCopies = fb->fScaleSpent = fb->fScaleSkipped = 0;
+		fb->pipeGeometry();
+	}
+	IOLog("NativeDisplay: scale %u: pipe 0x%05x takes %ux%u (stride %u) to %ux%u at %u,%u, step %u/%u\n",
+	    fb->fScaleMode, fb->fPipeOff, fb->fScaleMode ? fb->fScaleSrcW : fb->fWidth,
+	    fb->fScaleMode ? fb->fScaleSrcH : fb->fHeight, fb->fScaleMode ? fb->fScaleStride : fb->fRowBytes,
+	    fb->fScaleMode ? fb->fScaleOutW : fb->fWidth, fb->fScaleMode ? fb->fScaleOutH : fb->fHeight,
+	    fb->fScaleMode ? fb->fScaleOutX : 0, fb->fScaleMode ? fb->fScaleOutY : 0,
+	    native_phase_step(fb->fScaleMode ? fb->fScaleSrcW : fb->fWidth,
+	    fb->fScaleMode ? fb->fScaleOutW : fb->fWidth),
+	    native_phase_step(fb->fScaleMode ? fb->fScaleSrcH : fb->fHeight,
+	    fb->fScaleMode ? fb->fScaleOutH : fb->fHeight));
+	return (int)fb->fScaleMode;
+}
+
+/*
+ * @@pipe: every register of the pipe the panel is scanned out by, scaler included. The boot log only
+ * prints a few of them, and which ones the loader set and this driver has to keep is the question the
+ * scale work keeps asking.
+ */
+extern "C" void
+native_display_dump_pipe(void)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		IOLog("NativeDisplay: pipe: MDSS is not mapped\n");
+		return;
+	}
+	volatile uint8_t *base = fb->fMdss;
+	const uint32_t off = fb->fPipeOff;
+	IOLog("NativeDisplay: pipe 0x%05x: src %ux%u img %ux%u at %u,%u dst %ux%u at %u,%u stride %u "
+	    "format 0x%08x opmode 0x%08x addr 0x%08x current 0x%08x\n",
+	    off,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_SIZE) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_SIZE) >> 16,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_IMG_SIZE) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_IMG_SIZE) >> 16,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_XY) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_XY) >> 16,
+	    native_mdss_read(base, off + NATIVE_SSPP_OUT_SIZE) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_OUT_SIZE) >> 16,
+	    native_mdss_read(base, off + NATIVE_SSPP_OUT_XY) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_OUT_XY) >> 16,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff,
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_FORMAT),
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC_OP_MODE),
+	    native_mdss_read(base, off + NATIVE_SSPP_SRC0_ADDR),
+	    native_mdss_read(base, off + NATIVE_SSPP_CURRENT_SRC0_ADDR));
+	IOLog("NativeDisplay: pipe 0x%05x: scale 0x%08x step x %u y %u init x %u y %u, mode %u, "
+	    "%llu copies %llu skipped\n", off,
+	    native_mdss_read(base, off + NATIVE_SSPP_SCALE_CONFIG),
+	    native_mdss_read(base, off + NATIVE_SSPP_SCALE_PHASE_STEP_X),
+	    native_mdss_read(base, off + NATIVE_SSPP_SCALE_PHASE_STEP_Y),
+	    native_mdss_read(base, off + NATIVE_SSPP_SCALE_INIT_PHASE_X),
+	    native_mdss_read(base, off + NATIVE_SSPP_SCALE_INIT_PHASE_Y),
+	    fb->fScaleMode, fb->fScaleCopies, fb->fScaleSkipped);
 }
 
 /*
