@@ -354,6 +354,9 @@ static const struct {
 #define NATIVE_SSPP_SRC0_ADDR   0x14
 #define NATIVE_SSPP_CURRENT_SRC0_ADDR 0x0A4   /* the address the pipe is scanning, not the staged one */
 #define NATIVE_SSPP_SRC_YSTRIDE 0x24
+#define NATIVE_SSPP_SRC_SIZE    0x00          /* height in the high half, width in the low one */
+#define NATIVE_SSPP_SRC_XY      0x08
+#define NATIVE_SSPP_SRC_FORMAT  0x30
 #define NATIVE_PP0_OFF          0x71000       /* the pingpong the loader paired with CTL0/MIXER0 */
 #define NATIVE_PP_TEAR_CHECK_EN 0x00
 #define NATIVE_PP_SYNC_CONFIG_VSYNC 0x04
@@ -405,7 +408,13 @@ AppleCLCD::probeFlip()
 		uint32_t addr = native_mdss_read(fMdss, native_mdss_pipes[i].off + NATIVE_SSPP_SRC0_ADDR);
 		uint32_t stride = native_mdss_read(fMdss, native_mdss_pipes[i].off + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff;
 		if (addr != 0) {
-			IOLog("NativeDisplay: flip: pipe at 0x%05x reads from 0x%08x, %u a row\n", native_mdss_pipes[i].off, addr, stride);
+			uint32_t size = native_mdss_read(fMdss, native_mdss_pipes[i].off + NATIVE_SSPP_SRC_SIZE);
+			uint32_t xy = native_mdss_read(fMdss, native_mdss_pipes[i].off + NATIVE_SSPP_SRC_XY);
+			/* The fetch is the panel only if this reads 1080x1920 at 0,0: a smaller source
+			 * (the suzuran 720-wide stream) leaves rows of the panel to whatever was last there. */
+			IOLog("NativeDisplay: flip: pipe at 0x%05x reads from 0x%08x, %u a row, %ux%u at %u,%u format 0x%08x\n",
+			    native_mdss_pipes[i].off, addr, stride, size & 0xffff, size >> 16, xy & 0xffff, xy >> 16,
+			    native_mdss_read(fMdss, native_mdss_pipes[i].off + NATIVE_SSPP_SRC_FORMAT));
 		}
 		if (addr == (uint32_t)fPhys && found < 0) {
 			found = (int)i;
@@ -500,25 +509,38 @@ AppleCLCD::probeFlip()
 	PE_parse_boot_argn("lumiafb_ppfix", &ppfix, sizeof(ppfix));
 	if (ppfix) {
 		uint32_t sync = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC);
-		uint32_t line0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		uint32_t height = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffffu;
+		uint32_t line0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
 		uint64_t began = mach_absolute_time();
-		IODelay(2000);
-		uint32_t line1 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		/* 8 ms is half a frame at 60 Hz, so the sample spans many lines but rarely the wrap. */
+		IODelay(8000);
+		uint32_t line1 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		uint32_t vclks = sync & 0xffffu;
-		uint32_t lines = line1 >= line0 ? line1 - line0 : 0;
+		uint32_t lines;
+		if (line1 >= line0) {
+			lines = line1 - line0;
+		} else if (height > line0) {
+			/* The counter counts up to sync_cfg_height and wraps: a sample that straddles the
+			 * wrap still measured every line the panel scanned. */
+			lines = (height - line0) + line1;
+		} else {
+			lines = 0;
+		}
 		uint32_t want = (vclks != 0 && lines != 0 && ns != 0)
 		    ? (uint32_t)((uint64_t)lines * vclks * 1000000000ull / (ns * 2163ull * 60ull)) : 0;
+		uint32_t mhz100 = (lines != 0 && ns != 0)
+		    ? (uint32_t)((uint64_t)lines * vclks * 100000ull / ns) : 0;
 		if (want >= 32 && want <= 4095 && want != vclks) {
 			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC,
 			    (sync & 0xffff0000u) | want);
-			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us: %u -> %u clks/line (sync 0x%08x)\n",
-			    lines, ns / 1000, vclks, want,
+			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us (%u.%02u MHz): %u -> %u clks/line (sync 0x%08x)\n",
+			    lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want,
 			    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC));
 		} else {
-			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us: %u clks/line kept (want %u)\n",
-			    lines, ns / 1000, vclks, want);
+			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us (%u.%02u MHz): %u clks/line kept (want %u)\n",
+			    lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want);
 		}
 	}
 }
