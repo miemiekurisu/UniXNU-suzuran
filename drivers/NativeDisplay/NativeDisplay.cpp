@@ -417,6 +417,21 @@ AppleCLCD::probeFlip()
 	fPipeOff = native_mdss_pipes[found].off;
 	fFlushBits = native_mdss_pipes[found].flush;
 	fCtlOff = ctl;
+	/*
+	 * The pipe walks the rows with its own stride while this driver lays the panel
+	 * out with fRowBytes. A bootloader stride that differs shifts the image a few
+	 * bytes more every row: invisible at the top, wrecked rows across the bottom.
+	 */
+	uint32_t pipeStride = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff;
+	if (pipeStride != fRowBytes) {
+		IOLog("NativeDisplay: flip: pipe stride %u does not match the panel rows %u: taking %u\n",
+		    pipeStride, fRowBytes, fRowBytes);
+		native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE,
+		    (native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff0000u) | fRowBytes);
+		native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
+	} else {
+		IOLog("NativeDisplay: flip: pipe stride %u matches the panel rows\n", pipeStride);
+	}
 	fFlipLock = IOLockAlloc();
 	if (fFlipLock == NULL) {
 		return;
