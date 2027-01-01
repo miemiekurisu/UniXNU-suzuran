@@ -35,6 +35,7 @@ extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __att
 // NativeDisplay owns the MDSS mapping; these are absent when the display driver did not load.
 extern "C" void native_display_dump_pp(void) __attribute__((weak));
 extern "C" int native_display_pp_write(uint32_t offset, uint32_t value) __attribute__((weak));
+extern "C" int native_display_set_latch(int32_t microseconds, int32_t mode) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -584,7 +585,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -600,6 +601,32 @@ void NativeUsbDevice::handleCommand(char *line)
         } else {
             const int ret = native_display_pp_write(offset, value);
             reply("@@ ppw +0x%x = 0x%x -> %d\r\n", offset, value, ret);
+        }
+    } else if (strcmp(command, "fb") == 0) {
+        char *sub = nextToken(&cursor);
+        if (sub == nullptr || strcmp(sub, "show") == 0) {
+            if (native_display_dump_pp != nullptr) native_display_dump_pp();
+            else reply("@@ fb: NativeDisplay is not loaded\r\n");
+        } else if (strcmp(sub, "latch") == 0) {
+            uint32_t us = 0;
+            if (!parseHex(nextToken(&cursor), &us)) {
+                reply("@@ fb latch: usage: @@fb latch <microseconds, hex, 0 turns the wait off>\r\n");
+            } else if (native_display_set_latch == nullptr) {
+                reply("@@ fb: NativeDisplay is not loaded\r\n");
+            } else {
+                reply("@@ fb latch 0x%x -> %d\r\n", us, native_display_set_latch((int32_t)us, -1));
+            }
+        } else if (strcmp(sub, "mode") == 0) {
+            uint32_t mode = 0;
+            if (!parseHex(nextToken(&cursor), &mode)) {
+                reply("@@ fb mode: usage: @@fb mode <bits: 1 int, 2 line, 4 addr, 8 time, 0 all>\r\n");
+            } else if (native_display_set_latch == nullptr) {
+                reply("@@ fb: NativeDisplay is not loaded\r\n");
+            } else {
+                reply("@@ fb mode 0x%x -> %d\r\n", mode, native_display_set_latch(-1, (int32_t)mode));
+            }
+        } else {
+            reply("@@ fb: usage: @@fb [show|latch <us>|mode <bits>]\r\n");
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;

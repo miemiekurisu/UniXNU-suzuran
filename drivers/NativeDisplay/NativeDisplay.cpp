@@ -172,6 +172,8 @@ public:
 	bool          fCpuFlip;       /* lumiafb_flip=2: the second buffer is in the panel's carveout */
 	bool          fBufCleared[2]; /* each buffer is cleared once before its first frame */
 	uint32_t      fLatchUS;       /* lumiafb_latch: how long a flip may wait for the pipe to leave its old buffer */
+	uint32_t      fLatchMode;     /* lumiafb_latchmode: which signals end that wait (1 int, 2 line, 4 addr, 8 time) */
+	uint32_t      fLatchBreak;    /* the signal that ended the last wait, or 0 when none did */
 	uint64_t      fLatchWaits;
 	uint64_t      fLatchTimeouts;
 
@@ -398,6 +400,12 @@ AppleCLCD::probeFlip()
 	PE_parse_boot_argn("lumiafb_flip", &on, sizeof(on));
 	fLatchUS = 20000;
 	PE_parse_boot_argn("lumiafb_latch", &fLatchUS, sizeof(fLatchUS));
+	/* 0 means all four: whichever of the counters moves first wins. */
+	fLatchMode = 0xF;
+	PE_parse_boot_argn("lumiafb_latchmode", &fLatchMode, sizeof(fLatchMode));
+	if (fLatchMode == 0) {
+		fLatchMode = 0xF;
+	}
 	fCpuFlip = on == 2;
 	if (on == 0 || fSurface == NULL) {
 		return;
@@ -519,6 +527,32 @@ AppleCLCD::probeFlip()
 		ppStart, ppRd, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
 		native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu,
 		native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fLatchUS);
+	/*
+	 * flipTo's boundary wait is built on these two counters, and whether they advance at all is
+	 * hardware state we cannot read out of a register map: sample them once, here, so the boot log
+	 * says whether a flip can ever see a frame boundary. INT_COUNT_VAL is what AOSP reads as the
+	 * read pointer (mdss_mdp_intf_cmd.c:mdss_mdp_cmd_line_count, [init, height] with a wrap at
+	 * height); LINE_COUNT is the counter earlier builds watched. 8 ms is half a frame at 60 Hz, so
+	 * neither sample should straddle more than one wrap.
+	 */
+	{
+		uint32_t spanH = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffffu;
+		uint32_t spanI = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL) & 0xffffu;
+		uint32_t span = spanH > spanI ? spanH - spanI : 0x10000u;
+		uint32_t lineA = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
+		uint32_t intA = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
+		uint64_t t0 = mach_absolute_time();
+		IODelay(8000);
+		uint32_t lineB = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
+		uint32_t intB = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		uint32_t lineRun = lineB >= lineA ? lineB - lineA : (span - lineA) + lineB;
+		uint32_t intRun = intB >= intA ? intB - intA : (span - intA) + intB;
+		IOLog("NativeDisplay: flip: pp counters over %llu us: line %u->%u (+%u), int %u->%u (+%u), span %u: %s %s\n",
+		    ns / 1000, lineA, lineB, lineRun, intA, intB, intRun, span,
+		    lineRun != 0 ? "line runs" : "line FROZEN", intRun != 0 ? "int runs" : "int FROZEN");
+	}
 	/*
 	 * lumiafb_pppos re-derives the row window the way mdss_mdp_cmd_tearcheck_cfg() does with yres
 	 * 1920.  0: leave PP0 alone (loader v34 already wrote these); 1: start_pos only; 2: init, start,
@@ -678,45 +712,73 @@ AppleCLCD::flipTo(int which)
 	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC0_ADDR, s->gpuPhys);
 	native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
 	/*
-	 * The pipe latches SRC0_ADDR at a frame boundary: the loader left PP0's autorefresh running,
-	 * one frame per vsync, so for up to a frame the pipe still scans the buffer just replaced.
-	 * Writing that buffer before the pipe has left it puts new pixels under the rows still being
-	 * fetched, and the lower half of the panel flickers for as long as the copy takes. Wait until
-	 * the pipe's current source reads back as the new buffer (and has been seen on the old one,
-	 * in case 0x0A4 is only an alias of the staged register) or until PP0's line counter wraps.
+	 * The pipe latches SRC0_ADDR at a frame boundary: the loader left PP0's autorefresh running, one
+	 * frame per vsync, so for up to a frame the pipe still scans the buffer just replaced, and
+	 * writing that buffer early puts new pixels under rows the panel has not scanned yet. The only
+	 * thing that matters here is knowing that a boundary has passed. Three registers can say so and which of them moves depends on
+	 * the state the bootloader left PP0 in, so sample all of them instead of trusting one:
+	 *
+	 *   PP_INT_COUNT_VAL (0x14)  the read pointer AOSP waits on. mdss_mdp_intf_cmd.c:
+	 *                            mdss_mdp_cmd_line_count() runs it over [VSYNC_INIT_VAL,
+	 *                            SYNC_CONFIG_HEIGHT] and wraps it at height.
+	 *   PP_LINE_COUNT    (0x2c)  the counter this file watched before v56.
+	 *   CURRENT_SRC0_ADDR        the staged address aliasing the live one, and whether it was ever
+	 *                            seen on the buffer being replaced.
+	 *
+	 * lumiafb_latchmode chooses (1 int, 2 line, 4 addr, 8 time, 0 = all). A counter ends the wait
+	 * once it has run a full panel frame, 2163 lines, past where it started: that is a frame
+	 * boundary whether the counter wraps at height or at 0x10000. If nothing moves the wait runs
+	 * its full lumiafb_latch and the log says which registers were frozen, so a wrong guess about
+	 * the hardware shows up as data instead of as a 20 ms stall nobody can see.
 	 */
 	if (fLatchUS != 0) {
+		const uint32_t height = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffffu;
+		const uint32_t init = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL) & 0xffffu;
+		const uint32_t span = height > init ? height - init : 0x10000u;
+		const uint32_t frame = 2163;    /* the panel's vtotal, in counter units per frame */
+		const uint32_t line0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
+		const uint32_t int0 = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
 		uint64_t began = mach_absolute_time();
-		uint32_t prev = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
-		bool sawOld = false, wrapped = false;
-		for (uint32_t waited = 0; waited < fLatchUS; waited += 100) {
-			uint32_t cur = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR);
-			uint32_t line = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		bool sawOld = false;
+		uint32_t broke = 0;
+		for (uint32_t waited = 0; waited < fLatchUS && broke == 0; waited += 100) {
+			const uint32_t cur = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR);
+			const uint32_t line = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu;
+			const uint32_t intc = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu;
+			const uint32_t lineRun = line >= line0 ? line - line0 : (span - line0) + line;
+			const uint32_t intRun = intc >= int0 ? intc - int0 : (span - int0) + intc;
 			if (old != 0 && cur == old) {
 				sawOld = true;
 			}
-			if (line < prev) {
-				wrapped = true;
-			}
-			prev = line;
-			if ((cur == s->gpuPhys && sawOld) || wrapped) {
-				break;
+			if ((fLatchMode & 2) && lineRun >= frame) {
+				broke = 2;
+			} else if ((fLatchMode & 1) && intRun >= frame) {
+				broke = 1;
+			} else if ((fLatchMode & 4) && sawOld && cur == s->gpuPhys) {
+				broke = 4;
 			}
 			IODelay(100);
 		}
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-		fLatchWaits++;
-		if (!wrapped && !sawOld) {
+		if (broke == 0) {
 			fLatchTimeouts++;
+			if (fLatchMode & 8) {
+				broke = 8;      /* the wait itself was the boundary */
+			}
 		}
-		if (fLatchWaits <= 8 || (fLatchWaits % 512) == 0 || (!wrapped && !sawOld && fLatchTimeouts <= 4)) {
-			IOLog("NativeDisplay: flip %llu: %s after %llu us (current 0x%08x line %u, %s)%s\n",
-			    fLatchWaits, wrapped || sawOld ? "left the old buffer" : "still on the old buffer",
-			    ns / 1000, native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR),
-			    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
-			    sawOld ? "current moved with the pipe" : "current never showed the old buffer",
-			    fLatchTimeouts != 0 && (!wrapped && !sawOld) ? " TIMEOUT" : "");
+		fLatchWaits++;
+		fLatchBreak = broke;
+		if (fLatchWaits <= 8 || (fLatchWaits % 512) == 0 || fLatchTimeouts <= 4) {
+			IOLog("NativeDisplay: flip %llu: %s after %llu us (int %u->%u, line %u->%u, span %u, mode 0x%x)\n",
+			    fLatchWaits,
+			    broke == 1 ? "int crossed a frame" : broke == 2 ? "line crossed a frame" :
+			    broke == 4 ? "address followed the pipe" : broke == 8 ? "waited a frame blindly" :
+			    "NOTHING MOVED",
+			    ns / 1000,
+			    int0, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu,
+			    line0, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT) & 0xffffu,
+			    span, fLatchMode);
 		}
 	}
 	fFront = which;
@@ -1395,6 +1457,8 @@ native_display_dump_pp(void)
 	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
 	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffff,
 	    native_mdss_read(base, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fb->fLatchUS);
+	IOLog("NativeDisplay: pp: latch mode 0x%x, last break 0x%x, %llu waits %llu timeouts\n",
+	    fb->fLatchMode, fb->fLatchBreak, fb->fLatchWaits, fb->fLatchTimeouts);
 }
 
 extern "C" int
@@ -1422,5 +1486,29 @@ native_display_pp_write(uint32_t offset, uint32_t value)
 	const uint32_t readback = native_mdss_read(fb->fMdss, NATIVE_PP0_OFF + offset);
 	IOLog("NativeDisplay: pp write +0x%02x = %u (0x%08x), reads %u (0x%08x)\n",
 	    offset, value, value, readback, readback);
+	return 0;
+}
+
+/*
+ * @@fb latch <us> / @@fb mode <bits>, from NativeUsbDevice. Which signal really marks a frame
+ * boundary is the one thing in the flip path that cannot be read out of a register dump, so it
+ * has to be tunable while the phone is up: a wrong guess otherwise costs a reboot to find out.
+ * Negative means "leave this one alone".
+ */
+extern "C" int
+native_display_set_latch(int32_t microseconds, int32_t mode)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL) {
+		return -1;
+	}
+	if (microseconds >= 0) {
+		fb->fLatchUS = (uint32_t)microseconds;
+	}
+	if (mode >= 0) {
+		fb->fLatchMode = mode != 0 ? (uint32_t)mode : 0xFu;
+	}
+	IOLog("NativeDisplay: latch %u us, mode 0x%x, last break 0x%x, %llu waits %llu timeouts\n",
+	    fb->fLatchUS, fb->fLatchMode, fb->fLatchBreak, fb->fLatchWaits, fb->fLatchTimeouts);
 	return 0;
 }
