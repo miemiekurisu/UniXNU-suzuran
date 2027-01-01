@@ -104,9 +104,9 @@ enum {
  * presented as a real iPhone screen: by default the iPhone X's 1125x2436 (375x812
  * points @3x), or the canvas-width/canvas-height of the provider (the ADT's /arm-io/disp0,
  * which IOMobileFramebuffer.framework reads too).
- * The Lumia's firmware framebuffer is 1080x1920 (scaled up to the 1440x2560
- * panel by the display hardware), so by default the canvas is scaled to fit
- * it whole, centred, with bars at the sides (886x1920 at x 97).
+ * The boot framebuffer here is the sumire panel itself (1080x1920), so by
+ * default the canvas is scaled to fit it whole and centred (the ADT's 750x1334
+ * canvas becomes 1079x1920 at x 0).
  * Boot-arg lumiafb_fit=0 copies it 1:1 and centred instead (top and bottom
  * cut off); lumiafb_native=1 presents the real framebuffer size.
  */
@@ -235,7 +235,7 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("lumiafb_native", &native, sizeof(native));
 	fLogicalW = fWidth;
 	fLogicalH = fHeight;
-	/* The 1440x2560 panel is wider than the iPhone X canvas: centre the canvas in it instead. */
+	/* Unless lumiafb_native=1, report the ADT canvas; fFit below scales that canvas into the panel. */
 	if (!native) {
 		fLogicalW = NATIVE_FB_LOGICAL_W;
 		fLogicalH = NATIVE_FB_LOGICAL_H;
@@ -361,6 +361,12 @@ static const struct {
 #define NATIVE_PP_TEAR_CHECK_EN 0x00
 #define NATIVE_PP_SYNC_CONFIG_VSYNC 0x04
 #define NATIVE_PP_SYNC_CONFIG_HEIGHT 0x08
+#define NATIVE_PP_SYNC_WRCOUNT  0x0C
+#define NATIVE_PP_VSYNC_INIT_VAL 0x10
+#define NATIVE_PP_INT_COUNT_VAL  0x14
+#define NATIVE_PP_SYNC_THRESH   0x18
+#define NATIVE_PP_START_POS     0x1C
+#define NATIVE_PP_RD_PTR_IRQ    0x20
 #define NATIVE_PP_LINE_COUNT    0x2C
 #define NATIVE_PP_AUTOREFRESH_CONFIG 0x30
 #define NATIVE_CTL_LAYER0       0x00
@@ -487,23 +493,61 @@ AppleCLCD::probeFlip()
 	    fFlushBits, fCtlOff);
 	/*
 	 * What the loader left PP0 doing.  SYNC_CONFIG_VSYNC's low bits are the vsync clocks per line
-	 * (vtotal * fps must divide the 19.2 MHz vsync clock: 147 for 2163 lines at 60 Hz; 216 runs the
+	 * (vtotal * fps must divide the 19.2 MHz vsync clock: 148 for 2163 lines at 60 Hz; 216 runs the
 	 * counter at 41 Hz), height is vtotal, AUTOREFRESH_CONFIG bit 31 enables the once-per-vsync
-	 * re-scan.  The line counter and the current source address below pace flipTo()'s latch wait.
+	 * re-scan.  The tear check's row window is START_POS..WRCOUNT: mdss_mdp_intf_cmd.c derives it
+	 * from yres (start_pos 1920, rd_ptr_irq 1921, wrcount start_pos + 4 + 1 = 1925), and the
+	 * suzuran loader left 1280/1281/1285 there, so a 2163-row panel began fetching the next frame
+	 * at row 1280 and rewrote rows it had not scanned yet: the lower-half snow.  Loader v34
+	 * rewrites the window; lumiafb_pppos repeats it from here without a new boot image.
 	 */
-	IOLog("NativeDisplay: flip: pp tear %u sync 0x%08x height %u line %u auto 0x%08x, latch %u us\n",
-	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_TEAR_CHECK_EN),
-	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC),
-	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT),
-	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
-	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fLatchUS);
+	uint32_t ppEn = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_TEAR_CHECK_EN);
+	uint32_t ppSync = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC);
+	uint32_t ppHeight = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT);
+	uint32_t ppWr = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_WRCOUNT);
+	uint32_t ppInit = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL);
+	uint32_t ppThresh = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_THRESH);
+	uint32_t ppStart = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_START_POS);
+	uint32_t ppRd = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_RD_PTR_IRQ);
+	IOLog("NativeDisplay: flip: pp tear %u sync 0x%08x (%u clks/line) height %u hi 0x%x wrcount %u init %u thresh 0x%08x start %u rd %u line %u int %u auto 0x%08x, latch %u us\n",
+		ppEn, ppSync, ppSync & 0xffffu, ppHeight & 0xffffu, ppHeight >> 16, ppWr, ppInit, ppThresh,
+		ppStart, ppRd, native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
+		native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_INT_COUNT_VAL) & 0xffffu,
+		native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fLatchUS);
 	/*
-	 * The loader writes 216 vsync clocks per line ((1<<19)|0xd8), which is 60 Hz for a 28 MHz vsync
-	 * clock; the MDP vsync clock on this SoC is the 19.2 MHz XO, so 216 paces the internal autorefresh
-	 * at 41 Hz and the panel never runs at its 60 Hz. Rather than trust either number, sample PP0's
-	 * line counter for 2 ms while the loader's value is running: lines/s * clocks/line is the real
-	 * vsync clock, and vsync_clock / (2163 * 60) is the value this panel wants. lumiafb_ppfix=1
-	 * rewrites only the low 16 bits (the counter stays on its internal source) and logs both numbers.
+	 * lumiafb_pppos re-derives the row window the way mdss_mdp_cmd_tearcheck_cfg() does with yres
+	 * 1920.  0: leave PP0 alone (loader v34 already wrote these); 1: start_pos only; 2: init, start,
+	 * rd and wrcount; 3: also height 2163 for the internal-vsync counter.  A running tear check may
+	 * take the new window on the next frame, so read back and log what stuck.
+	 */
+	uint32_t pppos = 0;
+	PE_parse_boot_argn("lumiafb_pppos", &pppos, sizeof(pppos));
+	if (pppos) {
+		if (pppos >= 1) {
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_START_POS, 1920);
+		}
+		if (pppos >= 2) {
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL, 1920);
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_RD_PTR_IRQ, 1921);
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_WRCOUNT, 1925);
+		}
+		if (pppos >= 3) {
+			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT, 2163);
+		}
+		IOLog("NativeDisplay: flip: pppos=%u: wrcount %u init %u start %u rd %u height %u line %u\n", pppos,
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_WRCOUNT),
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_VSYNC_INIT_VAL),
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_START_POS),
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_RD_PTR_IRQ),
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT) & 0xffffu,
+			native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT));
+	}
+	/*
+	 * The MDP vsync clock is the 19.2 MHz XO and this panel wants 19.2 MHz / (2163 * 60) ~ 148
+	 * clocks per line. Rather than trust the loader's number, sample PP0's line counter for 8 ms:
+	 * lines/s * clocks/line is the real vsync clock, and vsync_clock / (2163 * 60) is the value
+	 * the panel wants. lumiafb_ppfix=1 rewrites only the low 16 bits (the counter stays on its
+	 * internal source), rounding to the nearest clock so 148 does not drift to 147, and logs both.
 	 */
 	uint32_t ppfix = 0;
 	PE_parse_boot_argn("lumiafb_ppfix", &ppfix, sizeof(ppfix));
@@ -523,24 +567,25 @@ AppleCLCD::probeFlip()
 			lines = line1 - line0;
 		} else if (height > line0) {
 			/* The counter counts up to sync_cfg_height and wraps: a sample that straddles the
-			 * wrap still measured every line the panel scanned. */
+			* wrap still measured every line the panel scanned. */
 			lines = (height - line0) + line1;
 		} else {
 			lines = 0;
 		}
-		uint32_t want = (vclks != 0 && lines != 0 && ns != 0)
-		    ? (uint32_t)((uint64_t)lines * vclks * 1000000000ull / (ns * 2163ull * 60ull)) : 0;
+		uint64_t denom = ns * 2163ull * 60ull;
+		uint32_t want = (vclks != 0 && lines != 0 && denom != 0)
+			? (uint32_t)(((uint64_t)lines * vclks * 1000000000ull + denom / 2) / denom) : 0;
 		uint32_t mhz100 = (lines != 0 && ns != 0)
-		    ? (uint32_t)((uint64_t)lines * vclks * 100000ull / ns) : 0;
+			? (uint32_t)((uint64_t)lines * vclks * 100000ull / ns) : 0;
 		if (want >= 32 && want <= 4095 && want != vclks) {
 			native_mdss_write(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC,
-			    (sync & 0xffff0000u) | want);
+				(sync & 0xffff0000u) | want);
 			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us (%u.%02u MHz): %u -> %u clks/line (sync 0x%08x)\n",
-			    lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want,
-			    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC));
+				lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want,
+				native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC));
 		} else {
 			IOLog("NativeDisplay: flip: ppfix %u lines in %llu us (%u.%02u MHz): %u clks/line kept (want %u)\n",
-			    lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want);
+				lines, ns / 1000, mhz100 / 100, mhz100 % 100, vclks, want);
 		}
 	}
 }
