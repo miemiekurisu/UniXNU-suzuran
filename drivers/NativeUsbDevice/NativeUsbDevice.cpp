@@ -82,6 +82,20 @@ void queueLine(void *context, uint32_t stage, const char *text)
     IOLockUnlock(queue->lock);
 }
 
+// Writes one line straight into the console tunnel, around the console ring: the heartbeat has
+// to arrive even when nothing else in this loop (or in pumpConsole) is making progress.
+void tunnelDirect(BootQueue *queue, const char *text)
+{
+    if (!queue->lock) return;
+    const size_t n = strlen(text);
+    IOLockLock(queue->lock);
+    for (size_t i = 0; i < n; i++) {
+        if (queue->tunnelHead - queue->tunnelTail >= kTunnelBytes) queue->tunnelTail++;
+        queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = static_cast<uint8_t>(text[i]);
+    }
+    IOLockUnlock(queue->lock);
+}
+
 // NativeSdhci answers false until the eMMC path is up, which took up to 30 s in boot 13
 // (NativeCpuClock's early thread waits that long); a line is given two minutes before it is
 // dropped so one failing write cannot hold the queue forever.
@@ -272,7 +286,17 @@ void NativeUsbDevice::run()
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
     uint64_t logBegan = 0;
+    uint64_t loopBegan = mach_absolute_time();
+    uint64_t loopGapMs = 0;
     for (;;) {
+        const uint64_t loopNow = mach_absolute_time();
+        uint64_t gapNs = 0;
+        absolutetime_to_nanoseconds(loopNow - loopBegan, &gapNs);
+        loopBegan = loopNow;
+        loopGapMs = gapNs / 1000000;
+        if (gapNs > 1500000000ull) {
+            IOLog("NativeUsb: the loop did not run for %llu ms\n", loopGapMs);
+        }
         if (!controller_.ready()) {
             // Bring-up stopped early. A slow heartbeat still records what the controller looks
             // like, which is the only evidence a boot survives: the console log does not.
@@ -365,6 +389,10 @@ void NativeUsbDevice::run()
                      controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
                      ep0_.configured() ? 1U : 0U, eventsSeen, logSent_);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
+            char beat[192];
+            snprintf(beat, sizeof beat, "[usb] beat %u ev %u tx %u loop %llu ms\r\n",
+                     alive, eventsSeen, logSent_, loopGapMs);
+            tunnelDirect(&queue_, beat);
             eventsSeen = 0;
         }
         if (controller_.logReady() && !controller_.logIdle() && logBegan != 0) {
