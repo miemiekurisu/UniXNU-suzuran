@@ -31,6 +31,16 @@
 
 extern "C" bool native_sdhci_boot_record(uint32_t stage, const char *text) __attribute__((weak));
 
+// video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
+// with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
+// driver's own lines turns the tunnel into the kernel console: every driver's IOLog arrives on
+// the host's serial port, live, including the ones written before this service started.
+extern "C" {
+extern char native_console_ring[];
+extern const uint32_t native_console_ring_bytes;
+extern volatile uint64_t native_console_ring_head;
+}
+
 namespace {
 
 constexpr uint32_t kQueuedLines = 24;
@@ -59,20 +69,6 @@ struct BootQueue {
     uint32_t tunnelTail;   // bytes ever drained by the USB thread
 };
 
-void tunnelAppend(BootQueue *queue, const char *text)
-{
-    uint32_t length = static_cast<uint32_t>(strlen(text));
-    if (length + 2 > kTunnelBytes) length = kTunnelBytes - 2;
-    while (queue->tunnelHead - queue->tunnelTail + length + 2 > kTunnelBytes) queue->tunnelTail++;
-    for (uint32_t i = 0; i < length; i++) {
-        queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = static_cast<uint8_t>(text[i]);
-    }
-    // A raw serial reader has no line discipline to turn LF into CRLF, and \r\n is what every
-    // terminal that attaches to /dev/cu.usbmodem expects.
-    queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = '\r';
-    queue->tunnel[queue->tunnelHead++ % kTunnelBytes] = '\n';
-}
-
 void queueLine(void *context, uint32_t stage, const char *text)
 {
     BootQueue *queue = static_cast<BootQueue *>(context);
@@ -83,7 +79,6 @@ void queueLine(void *context, uint32_t stage, const char *text)
     line.stage = stage;
     strlcpy(line.text, text, sizeof line.text);
     queue->head++;
-    tunnelAppend(queue, text);
     IOLockUnlock(queue->lock);
 }
 
@@ -133,12 +128,15 @@ private:
     // Copies what the tunnel holds into the block the core reads from, oldest bytes first.
     // Returns how many were copied.
     uint32_t drainTunnel(uint8_t *out, uint32_t capacity);
+    // Moves whatever the console wrote since the last pass into the tunnel ring, CRLF included.
+    void pumpConsole();
 
     usb::Controller controller_;
     usb::Ep0Control ep0_;
     BootQueue queue_ = {};
     uint32_t logInFlight_ = 0;   // bytes handed to the core and not yet completed
     uint32_t logSent_ = 0;       // bytes the host actually collected
+    uint64_t consoleCursor_ = 0; // console characters already handed to the tunnel
 };
 OSDefineMetaClassAndStructors(NativeUsbDevice, IOService)
 
@@ -207,6 +205,38 @@ uint32_t NativeUsbDevice::drainTunnel(uint8_t *out, uint32_t capacity)
     }
     IOLockUnlock(lock);
     return count;
+}
+
+void NativeUsbDevice::pumpConsole()
+{
+    IOLock *lock = queue_.lock;
+    const uint32_t ringBytes = native_console_ring_bytes;
+    if (!lock || !ringBytes) return;
+    const uint64_t mask = ringBytes - 1;
+    const uint64_t head = __atomic_load_n(&native_console_ring_head, __ATOMIC_ACQUIRE);
+    if (head <= consoleCursor_) return;
+    // If the console got more than the tunnel can hold ahead of us, jump to the newest part
+    // instead of spending the CPU to copy characters that would be dropped a moment later.
+    if (head - consoleCursor_ > ringBytes - kTunnelBytes / 2) {
+        consoleCursor_ = head - kTunnelBytes / 2;
+    }
+
+    char chunk[512];
+    uint32_t count = 0;
+    while (consoleCursor_ < head && count + 2 < sizeof chunk) {
+        char c = native_console_ring[consoleCursor_++ & mask];
+        if (c == '\r') continue;            // the ring only ever holds LF
+        if (c == '\n') chunk[count++] = '\r';
+        chunk[count++] = c;
+    }
+    if (!count) return;
+
+    IOLockLock(lock);
+    for (uint32_t i = 0; i < count; i++) {
+        if (queue_.tunnelHead - queue_.tunnelTail >= kTunnelBytes) queue_.tunnelTail++;
+        queue_.tunnel[queue_.tunnelHead++ % kTunnelBytes] = static_cast<uint8_t>(chunk[i]);
+    }
+    IOLockUnlock(lock);
 }
 
 void NativeUsbDevice::run()
@@ -286,6 +316,7 @@ void NativeUsbDevice::run()
             }
             ep0_.handle(event);
         }
+        pumpConsole();
         if (controller_.logReady() && controller_.logIdle()) {
             const uint32_t bytes = drainTunnel(controller_.logBuffer(),
                                                controller_.logCapacity());
