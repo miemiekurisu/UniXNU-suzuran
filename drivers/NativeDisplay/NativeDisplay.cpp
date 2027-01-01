@@ -169,6 +169,9 @@ public:
 	uintptr_t     fDrawPixels;    /* what present() writes: the panel's memory, or the back buffer */
 	bool          fCpuFlip;       /* lumiafb_flip=2: the second buffer is in the panel's carveout */
 	bool          fBufCleared[2]; /* each buffer is cleared once before its first frame */
+	uint32_t      fLatchUS;       /* lumiafb_latch: how long a flip may wait for the pipe to leave its old buffer */
+	uint64_t      fLatchWaits;
+	uint64_t      fLatchTimeouts;
 
 	void probeFlip();
 	void flipTo(int which);
@@ -349,7 +352,14 @@ static const struct {
 #define NATIVE_MDSS_BASE        0xfd900000ULL
 #define NATIVE_MDSS_SIZE        0x30000
 #define NATIVE_SSPP_SRC0_ADDR   0x14
+#define NATIVE_SSPP_CURRENT_SRC0_ADDR 0x0A4   /* the address the pipe is scanning, not the staged one */
 #define NATIVE_SSPP_SRC_YSTRIDE 0x24
+#define NATIVE_PP0_OFF          0x71000       /* the pingpong the loader paired with CTL0/MIXER0 */
+#define NATIVE_PP_TEAR_CHECK_EN 0x00
+#define NATIVE_PP_SYNC_CONFIG_VSYNC 0x04
+#define NATIVE_PP_SYNC_CONFIG_HEIGHT 0x08
+#define NATIVE_PP_LINE_COUNT    0x2C
+#define NATIVE_PP_AUTOREFRESH_CONFIG 0x30
 #define NATIVE_CTL_LAYER0       0x00
 #define NATIVE_CTL_FLUSH        0x18
 
@@ -372,6 +382,8 @@ AppleCLCD::probeFlip()
 	uint32_t on = 1, gl = 0;
 	PE_parse_boot_argn("suzurangl", &gl, sizeof(gl));
 	PE_parse_boot_argn("lumiafb_flip", &on, sizeof(on));
+	fLatchUS = 20000;
+	PE_parse_boot_argn("lumiafb_latch", &fLatchUS, sizeof(fLatchUS));
 	fCpuFlip = on == 2;
 	if (on == 0 || fSurface == NULL) {
 		return;
@@ -464,6 +476,18 @@ AppleCLCD::probeFlip()
 	}
 	IOLog("NativeDisplay: flip: pipe at 0x%05x (flush 0x%x), ctl at 0x%04x: frames are flipped to\n", fPipeOff,
 	    fFlushBits, fCtlOff);
+	/*
+	 * What the loader left PP0 doing.  SYNC_CONFIG_VSYNC's low bits are the vsync clocks per line
+	 * (vtotal * fps must divide the 19.2 MHz vsync clock: 147 for 2163 lines at 60 Hz; 216 runs the
+	 * counter at 41 Hz), height is vtotal, AUTOREFRESH_CONFIG bit 31 enables the once-per-vsync
+	 * re-scan.  The line counter and the current source address below pace flipTo()'s latch wait.
+	 */
+	IOLog("NativeDisplay: flip: pp tear %u sync 0x%08x height %u line %u auto 0x%08x, latch %u us\n",
+	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_TEAR_CHECK_EN),
+	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_VSYNC),
+	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_SYNC_CONFIG_HEIGHT),
+	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
+	    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_AUTOREFRESH_CONFIG), fLatchUS);
 }
 
 void
@@ -473,8 +497,51 @@ AppleCLCD::flipTo(int which)
 	if (!fFlip || s == NULL || which == fFront) {
 		return;
 	}
+	uint32_t old = fPanel[fFront] != NULL ? fPanel[fFront]->gpuPhys : 0;
 	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC0_ADDR, s->gpuPhys);
 	native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
+	/*
+	 * The pipe latches SRC0_ADDR at a frame boundary: the loader left PP0's autorefresh running,
+	 * one frame per vsync, so for up to a frame the pipe still scans the buffer just replaced.
+	 * Writing that buffer before the pipe has left it puts new pixels under the rows still being
+	 * fetched, and the lower half of the panel flickers for as long as the copy takes. Wait until
+	 * the pipe's current source reads back as the new buffer (and has been seen on the old one,
+	 * in case 0x0A4 is only an alias of the staged register) or until PP0's line counter wraps.
+	 */
+	if (fLatchUS != 0) {
+		uint64_t began = mach_absolute_time();
+		uint32_t prev = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+		bool sawOld = false, wrapped = false;
+		for (uint32_t waited = 0; waited < fLatchUS; waited += 100) {
+			uint32_t cur = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR);
+			uint32_t line = native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT);
+			if (old != 0 && cur == old) {
+				sawOld = true;
+			}
+			if (line < prev) {
+				wrapped = true;
+			}
+			prev = line;
+			if ((cur == s->gpuPhys && sawOld) || wrapped) {
+				break;
+			}
+			IODelay(100);
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		fLatchWaits++;
+		if (!wrapped && !sawOld) {
+			fLatchTimeouts++;
+		}
+		if (fLatchWaits <= 8 || (fLatchWaits % 512) == 0 || (!wrapped && !sawOld && fLatchTimeouts <= 4)) {
+			IOLog("NativeDisplay: flip %llu: %s after %llu us (current 0x%08x line %u, %s)%s\n",
+			    fLatchWaits, wrapped || sawOld ? "left the old buffer" : "still on the old buffer",
+			    ns / 1000, native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR),
+			    native_mdss_read(fMdss, NATIVE_PP0_OFF + NATIVE_PP_LINE_COUNT),
+			    sawOld ? "current moved with the pipe" : "current never showed the old buffer",
+			    fLatchTimeouts != 0 && (!wrapped && !sawOld) ? " TIMEOUT" : "");
+		}
+	}
 	fFront = which;
 	if (++fFlips <= 3 || fFlips % 1000 == 0) {
 		IOLog("NativeDisplay: flip %llu: surface %u (0x%08x)\n", fFlips, s->id, s->gpuPhys);
