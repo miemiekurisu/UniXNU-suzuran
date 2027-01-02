@@ -77,6 +77,7 @@ public:
 	uintptr_t kernelAddress();
 	uintptr_t cachedAddress();      /* GPU memory: a cached mapping of it, its lines invalidated first; else 0 */
 	uintptr_t readAddress();        /* the pixels through a cached mapping (lines invalidated first); kernelAddress() if none */
+	bool physicalRun(uint32_t *phys, uint64_t *length);   /* one contiguous physical run holding all of it */
 };
 
 /* Retained surface for an id, or NULL. */

@@ -157,6 +157,8 @@ public:
 	IOMemoryMap  *fMdssMap;
 	volatile uint8_t *fMdss;
 	IOMemoryMap  *fMmssMap;       /* MMSS clock controller, for lumiafbmdpclk */
+	uint32_t      fZeroMode;      /* lumiafb_zero: the pipe fetches the client's surface itself, nothing copied */
+	uint64_t      fZeroCopies;    /* frames handed to the pipe that way */
 	uint32_t      fMdpClkWant;    /* CFG_RCGR the boot argument asked for (0: never touch it) */
 	bool          fMdpClkOk;      /* ... and whether it took, tried again on the first frames */
 	volatile uint8_t *fMmss;
@@ -195,6 +197,7 @@ public:
 	bool applyMdpClock();
 	void flipTo(int which);
 	void pipeGeometry();
+	bool zeroCopy(uint32_t phys, uint32_t stride);
 	uint32_t panelBack();
 	void panelReady(uint32_t id, uint32_t screen);
 
@@ -306,6 +309,12 @@ AppleCLCD::start(IOService *provider)
 		if (scale == 1 && fFit && fScaleOutW != 0 && fScaleOutH != 0 &&
 		    (uint64_t)fScaleStride * fScaleSrcH <= (uint64_t)fRowBytes * fHeight) {
 			fScaleMode = 1;
+		}
+	}	{
+		uint32_t zero = 0;
+		PE_parse_boot_argn("lumiafb_zero", &zero, sizeof(zero));
+		if (zero == 1 && fFit && fScaleOutW != 0 && fScaleOutH != 0) {
+			fZeroMode = 1;
 		}
 	}
 	fLock = IOLockAlloc();
@@ -917,6 +926,44 @@ AppleCLCD::pipeGeometry()
 	native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
 }
 
+/*
+ * lumiafb_zero: point the panel's pipe at the client's own surface and let QSEED scale it, with nothing copied
+ * in between. The surface is the frame CoreAnimation just finished; the pipe reads it for as long as it is on
+ * screen, and the next swap points it at the other one, so the producer's own double buffer is the frame buffer.
+ * That removes the whole per-frame copy from the CPU, which is where the 28.9 ms went (boot 80).
+ *
+ * SRC0_ADDR is a double-buffered register: it takes effect on the flush at the next frame boundary, so there is
+ * no back buffer to protect and no reason to wait for one. The stride is the surface's, not the canvas's - the
+ * window server pads its rows (3008 -> 3072), and the pipe has to walk that padding to find the next row.
+ */
+bool
+AppleCLCD::zeroCopy(uint32_t phys, uint32_t stride)
+{
+	if (fMdss == NULL || fPipeOff == 0 || fCtlOff == 0 || fScaleSrcW == 0 || fScaleSrcH == 0 ||
+	    fScaleOutW == 0 || fScaleOutH == 0) {
+		return false;
+	}
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_SIZE, (fScaleSrcH << 16) | fScaleSrcW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_IMG_SIZE, (fScaleSrcH << 16) | fScaleSrcW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_XY, 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_OUT_SIZE, (fScaleOutH << 16) | fScaleOutW);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_OUT_XY, (fScaleOutY << 16) | fScaleOutX);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE,
+	    (native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff0000u) | (stride & 0xffffu));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_CONFIG, NATIVE_SCALE_BILINEAR);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_PHASE_STEP_X, native_phase_step(fScaleSrcW, fScaleOutW));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_PHASE_STEP_Y, native_phase_step(fScaleSrcH, fScaleOutH));
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_INIT_PHASE_X, 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SCALE_INIT_PHASE_Y, 0);
+	native_mdss_write(fMdss, fPipeOff + NATIVE_SSPP_SRC0_ADDR, phys);
+	native_mdss_write(fMdss, fCtlOff + NATIVE_CTL_FLUSH, fFlushBits);
+	if (fZeroCopies++ < 3 || (fZeroCopies % 500) == 0) {
+		IOLog("NativeDisplay: zero %llu: pipe reads 0x%08x, %ux%u stride %u -> %ux%u at %u,%u\n",
+		    fZeroCopies, phys, fScaleSrcW, fScaleSrcH, stride, fScaleOutW, fScaleOutH, fScaleOutX, fScaleOutY);
+	}
+	return true;
+}
+
 void
 AppleCLCD::flipTo(int which)
 {
@@ -1214,7 +1261,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	 * CoreAnimation flushes, also partway through a frame (boot 67: frames seen with half their layers),
 	 * and only a swap says the frame is whole. The buffer is shown if it holds the surface swapped to.
 	 */
-	if (fFlip) {
+	if (fFlip && !fZeroMode) {
 		IOLockLock(fFlipLock);
 		for (uint32_t layer = 0; layer < NATIVE_FB_LAYERS && fBackReady; layer++) {
 			if (get32(rec, 0x54 + 4 * layer) == fBackFor) {
@@ -1232,7 +1279,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		 * frontier and half-drawn or garbage rows below it - the flicker along the lower screen.
 		 */
 		IOLockLock(fPresentLock);
-		if (fFlip && fCpuFlip && fPanel[1] != NULL) {
+		if (fFlip && fCpuFlip && !fZeroMode && fPanel[1] != NULL) {
 			/* Copy into the buffer the pipe is not scanning, then point the pipe at it. */
 			int back = 1 - fFront;
 			fDrawPixels = fPanel[back]->kernelAddress();
@@ -1463,7 +1510,32 @@ AppleCLCD::present(const uint8_t *rec)
 		if (dx < 0 || dy < 0) {
 			dx = dy = 0;
 		}
-		if (fFit) {
+		/*
+		 * lumiafb_zero: the pipe fetches the frame out of the client's own surface and scales it itself, so not
+		 * one byte of it is copied. Two things have to hold - the layer is the canvas (full screen at 0,0, at
+		 * least canvas-sized, rows at least canvas-wide) and the surface is one physical run the MDP can walk.
+		 * When either fails the copy below runs instead, and the log says which one, once.
+		 */
+		if (fZeroMode && fFlip && fScaleSrcW != 0 && bpe == 4 && sx == 0 && sy == 0 &&
+		    w >= (int32_t)fScaleSrcW && h >= (int32_t)fScaleSrcH &&
+		    s->width >= fScaleSrcW && s->height >= fScaleSrcH && s->bytesPerRow >= fScaleStride) {
+			uint32_t phys = 0;
+			uint64_t run = 0;
+			const uint64_t need = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * fScaleSrcH;
+			if (s->physicalRun(&phys, &run) && run >= need) {
+				if (zeroCopy(phys + s->offset, s->bytesPerRow)) {
+					s->release();
+					continue;
+				}
+			} else {
+				static bool saidZero;
+				if (!saidZero) {
+					saidZero = true;
+					IOLog("NativeDisplay: zero: surface %u is not one physical run (%llu of %llu bytes needed): copying\n",
+					    s->id, run, need);
+				}
+			}
+		}		if (fFit) {
 			if (bpe == 4) {
 				presentFitted(s, src, sx, sy, dx, dy, w, h);
 			}
@@ -1917,8 +1989,7 @@ native_display_set_latch(int32_t microseconds, int32_t mode)
 /*
  * @@scale <0|1>: the CPU's fitted scale or the pipe's own. Reprogramming the pipe live is one flush, so
  * the A/B costs a command, not a boot: 2.5 minutes of iOS boot is a bad price for a register experiment.
- */
-extern "C" int
+ */extern "C" int
 native_display_set_scale(int32_t mode)
 {
 	AppleCLCD *fb = gNativeCLCD;
@@ -1926,6 +1997,7 @@ native_display_set_scale(int32_t mode)
 		return -1;
 	}
 	if (mode >= 0) {
+		fb->fZeroMode = 0;
 		fb->fScaleMode = (mode != 0) ? 1u : 0u;
 		fb->fScaleCopies = fb->fScaleSpent = fb->fScaleSkipped = 0;
 		fb->pipeGeometry();
@@ -1942,6 +2014,30 @@ native_display_set_scale(int32_t mode)
 	return (int)fb->fScaleMode;
 }
 
+/*
+ * @@zero <0|1>: the pipe reads the client's surface itself (no copy) or the copy path. Live, because the copy is
+ * 28.9 ms a frame and whether the MDP can walk the window server's memory is exactly the question that should
+ * cost a command instead of a boot. Turning it off puts the pipe back on the canvas geometry.
+ */
+extern "C" int
+native_display_set_zero(int32_t mode)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL || fb->fMdss == NULL || fb->fPipeOff == 0) {
+		return -1;
+	}
+	if (mode >= 0) {
+		fb->fZeroMode = (mode != 0) ? 1u : 0u;
+		fb->fZeroCopies = 0;
+		if (fb->fZeroMode == 0 && fb->fScaleMode == 0) {
+			fb->pipeGeometry();
+		}
+	}
+	IOLog("NativeDisplay: zero %u: %s, pipe 0x%05x, canvas %ux%u -> %ux%u at %u,%u\n", fb->fZeroMode,
+	    fb->fZeroMode ? "the pipe reads the client's surface, nothing copied" : "the CPU copies into the canvas",
+	    fb->fPipeOff, fb->fScaleSrcW, fb->fScaleSrcH, fb->fScaleOutW, fb->fScaleOutH, fb->fScaleOutX, fb->fScaleOutY);
+	return (int)fb->fZeroMode;
+}
 /*
  * @@pipe: every register of the pipe the panel is scanned out by, scaler included. The boot log only
  * prints a few of them, and which ones the loader set and this driver has to keep is the question the

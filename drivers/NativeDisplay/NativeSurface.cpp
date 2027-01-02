@@ -189,6 +189,27 @@ NativeSurface::readAddress()
 	flush_dcache64((addr64_t)va, allocSize, 0);
 	return va;
 }
+/*
+ * The whole surface as one physical run, or false. The panel's pipe has no scatter list: it walks rows from one
+ * address at a stride, so a surface the MDP is to scan out itself has to be contiguous. The window server's
+ * surfaces are (the graphics allocator hands out contiguous memory), but the check is the descriptor's, not an
+ * assumption.
+ */
+bool
+NativeSurface::physicalRun(uint32_t *phys, uint64_t *length)
+{
+	if (memory == NULL || phys == NULL || length == NULL || allocSize == 0) {
+		return false;
+	}
+	addr64_t address = 0;
+	const IOByteCount run = memory->getPhysicalSegment(0, &address, 0);
+	if (run < allocSize || address == 0 || address + (uint64_t)run > 0x100000000ull) {
+		return false;
+	}
+	*phys = (uint32_t)address;
+	*length = (uint64_t)run;
+	return true;
+}
 
 uintptr_t
 NativeSurface::kernelAddress()

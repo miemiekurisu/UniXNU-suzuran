@@ -39,6 +39,7 @@ extern "C" int native_display_set_latch(int32_t microseconds, int32_t mode) __at
 extern "C" int native_display_mdss_write(uint32_t offset, uint32_t value) __attribute__((weak));
 extern "C" int native_display_mdp_settings(uint32_t aosp) __attribute__((weak));
 extern "C" int native_display_set_scale(int32_t mode) __attribute__((weak));
+extern "C" int native_display_set_zero(int32_t mode) __attribute__((weak));
 extern "C" void native_display_dump_pipe(void) __attribute__((weak));
 extern "C" int native_display_mdp_clock(int32_t cfg) __attribute__((weak));
 // NativeBattery owns the SMB2 charger through the SPMI channel; absent when it did not load.
@@ -789,7 +790,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | clk [<cfg>] | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | zero <0|1> | mdw <off> <val> | mdpset <0|1> | clk [<cfg>] | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -845,6 +846,17 @@ void NativeUsbDevice::handleCommand(char *line)
             reply("@@ scale: NativeDisplay is not loaded\r\n");
         } else {
             reply("@@ scale %u -> %d\r\n", mode, native_display_set_scale((int32_t)mode));
+        }
+    } else if (strcmp(command, "zero") == 0) {
+        char *a = nextToken(&cursor);
+        uint32_t mode = 0;
+        if (a == nullptr || !parseHex(a, &mode)) {
+            if (native_display_set_zero != nullptr) native_display_set_zero(-1);
+            reply("@@ zero: usage: @@zero <0 copy | 1 the pipe reads the client's surface>\r\n");
+        } else if (native_display_set_zero == nullptr) {
+            reply("@@ zero: NativeDisplay is not loaded\r\n");
+        } else {
+            reply("@@ zero %u -> %d\r\n", mode, native_display_set_zero((int32_t)mode));
         }
     } else if (strcmp(command, "mdw") == 0) {
         uint32_t offset = 0, value = 0;
