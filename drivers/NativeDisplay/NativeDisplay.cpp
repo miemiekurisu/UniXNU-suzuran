@@ -1799,3 +1799,47 @@ native_display_mdp_settings(uint32_t aosp)
 	}
 	return 0;
 }
+
+/*
+ * The MDP command clock is what decides whether the panel's pipe can re-fetch
+ * a 1080x1920 frame every vsync. The loader leaves GPLL0/7 (85.71 MHz) there,
+ * which is not enough for a frame that QSEED also upscales: the pipe falls
+ * behind and the whole screen glitches for a few milliseconds every so often,
+ * even when nothing is drawing. lumiafbmdpclk=171 asks for GPLL0/3.5 instead,
+ * and this lets the host read and set the same register without a new boot:
+ * '@@clk' shows it, '@@clk 0x506' sets it.
+ */
+extern "C" int
+native_display_mdp_clock(int32_t cfg)
+{
+	AppleCLCD *fb = gNativeCLCD;
+	if (fb == NULL) {
+		return -1;
+	}
+	IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
+	    NATIVE_MMSS_SIZE, kIODirectionInOut);
+	IOMemoryMap *map = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
+	OSSafeReleaseNULL(mm);
+	if (map == NULL) {
+		IOLog("NativeDisplay: mdpclk: the MMSS clock registers did not map\n");
+		return -1;
+	}
+	volatile uint8_t *mmss = (volatile uint8_t *)map->getVirtualAddress();
+	const uint32_t had = native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR + 4);
+	if (cfg >= 0) {
+		native_mdss_write(mmss, NATIVE_MDP_CMD_RCGR + 4, (uint32_t)cfg);
+		native_mdss_write(mmss, NATIVE_MDP_CMD_RCGR,
+		    native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR) | 1u);
+		for (uint32_t i = 0; i < 1000; i++) {
+			if ((native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
+				break;
+			}
+			IODelay(1);
+		}
+	}
+	const uint32_t now = native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR + 4);
+	IOLog("NativeDisplay: mdpclk: cfg 0x%x -> 0x%x (%s)\n", had, now,
+	    cfg >= 0 ? "written, 0x506 is GPLL0/3.5 at 171 MHz" : "read only");
+	map->release();
+	return (int)now;
+}

@@ -40,6 +40,7 @@ extern "C" int native_display_mdss_write(uint32_t offset, uint32_t value) __attr
 extern "C" int native_display_mdp_settings(uint32_t aosp) __attribute__((weak));
 extern "C" int native_display_set_scale(int32_t mode) __attribute__((weak));
 extern "C" void native_display_dump_pipe(void) __attribute__((weak));
+extern "C" int native_display_mdp_clock(int32_t cfg) __attribute__((weak));
 // NativeBattery owns the SMB2 charger through the SPMI channel; absent when it did not load.
 extern "C" void native_battery_charger_dump(void) __attribute__((weak));
 extern "C" int native_battery_set_input_limit(uint32_t mA) __attribute__((weak));
@@ -788,7 +789,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | clk [<cfg>] | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -863,6 +864,19 @@ void NativeUsbDevice::handleCommand(char *line)
             reply("@@ mdpset: NativeDisplay is not loaded\r\n");
         } else {
             reply("@@ mdpset %u -> %d\r\n", aosp, native_display_mdp_settings(aosp));
+        }
+    } else if (strcmp(command, "clk") == 0) {
+        char *clkArg = nextToken(&cursor);
+        uint32_t clkCfg = 0;
+        if (clkArg == nullptr) {
+            if (native_display_mdp_clock == nullptr) reply("@@ clk: NativeDisplay is not loaded\r\n");
+            else reply("@@ clk: MDP_CMD_RCGR cfg 0x%x\r\n", native_display_mdp_clock(-1));
+        } else if (!parseHex(clkArg, &clkCfg)) {
+            reply("@@ clk: usage: @@clk [<raw cfg: 0x50d GPLL0/7, 0x506 GPLL0/3.5>]\r\n");
+        } else if (native_display_mdp_clock == nullptr) {
+            reply("@@ clk: NativeDisplay is not loaded\r\n");
+        } else {
+            reply("@@ clk 0x%x -> 0x%x\r\n", clkCfg, native_display_mdp_clock((int32_t)clkCfg));
         }
     } else if (strcmp(command, "chg") == 0) {
         char *a = nextToken(&cursor);
