@@ -427,6 +427,7 @@ void NativeUsbDevice::run()
     uint32_t repowerTries = 0;
     uint32_t lastDstsShape = 0xffffffffu;
     uint32_t shapeLogs = 0;
+    uint32_t logStalls = 0;
     uint32_t eventsSeen = 0;
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
@@ -497,6 +498,7 @@ void NativeUsbDevice::run()
                 logSent_ += (logInFlight_ > left) ? logInFlight_ - left : 0;
                 logInFlight_ = 0;
                 logBegan = 0;
+                logStalls = 0;
                 controller_.logComplete();
                 if (logSent_ != 0 && !sawBulk) {
                     sawBulk = true;
@@ -654,6 +656,24 @@ void NativeUsbDevice::run()
             lastBeat = now;
             alive++;
             nextBeatNs = (alive < 36) ? kFastBeatNs : kSlowBeatNs;
+            // Linux's runtime PM keeps a vote on the USB30 GDSC and the branch clocks for as
+            // long as the controller is in use. Nothing here re-votes after bring-up, so a
+            // domain that idles out takes the core with it: the link stays electrically
+            // visible while control transfers stop answering. This is a read-mostly check and
+            // only writes a register whose enable bit reads back clear.
+            char power[192];
+            bool powerTurned = false;
+            if (!controller_.usbPower(power, sizeof power, &powerTurned)) {
+                IOLog("NativeUsb: usb power fell out from under the link, re-attaching\n");
+                queueLine(&queue_, usb::Controller::kStageEnum,
+                          "usb: power fell out from under the link, re-attaching");
+                controller_.forgetDataEndpoints();
+                controller_.setDown();
+                controller_.bringUp();
+            } else if (powerTurned) {
+                IOLog("NativeUsb: usb power had been turned off: %s\n", power);
+                queueLine(&queue_, usb::Controller::kStageEnum, power);
+            }
             IOLog("NativeUsb: alive, dsts %08x dcfg %08x dalepena %08x gevnt %u, configured %u, "
                   "ev %u, log busy %u tx %u\n",
                   controller_.read(dwc3::kDsts), controller_.read(dwc3::kDcfg),
@@ -674,8 +694,8 @@ void NativeUsbDevice::run()
             appendRegulator(line, sizeof line, "l28", 0x5b00);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
             char beat[224];
-            snprintf(beat, sizeof beat, "[usb] beat %u ev %u tx %u loop %llu ms",
-                     alive, eventsSeen, logSent_, loopGapMs);
+            snprintf(beat, sizeof beat, "[usb] beat %u ev %u tx %u stall %u loop %llu ms",
+                     alive, eventsSeen, logSent_, logStalls, loopGapMs);
             appendRegulator(beat, sizeof beat, "l6", 0x4500);
             appendRegulator(beat, sizeof beat, "l24", 0x5700);
             appendRegulator(beat, sizeof beat, "l28", 0x5b00);
@@ -692,6 +712,32 @@ void NativeUsbDevice::run()
                 controller_.endLogTransfer();
                 logInFlight_ = 0;
                 logBegan = 0;
+                if (++logStalls >= 2) {
+                    // Two retirements in a row means the tunnel is not coming back on its own:
+                    // the core stopped consuming TRBs or the host stopped polling a device it
+                    // still believes exists. Re-attach: drop the pull-up, halt, rebuild the
+                    // device state machine, so the host enumerates a fresh serial port.
+                    char line[160];
+                    snprintf(line, sizeof line,
+                             "usb: the tunnel stalled twice (gsts %08x dsts %08x), re-attaching",
+                             controller_.read(dwc3::kGsts), controller_.read(dwc3::kDsts));
+                    IOLog("NativeUsb: %s\n", line);
+                    queueLine(&queue_, usb::Controller::kStageEnum, line);
+                    controller_.forgetDataEndpoints();
+                    controller_.setDown();
+                    if (controller_.bringUp()) {
+                        IOLog("NativeUsb: the stalled tunnel re-attached\n");
+                        queueLine(&queue_, usb::Controller::kStageEnum,
+                                  "usb: the stalled tunnel re-attached");
+                    } else {
+                        IOLog("NativeUsb: the stalled tunnel re-attach failed\n");
+                        queueLine(&queue_, usb::Controller::kStageEnum,
+                                  "usb: the stalled tunnel re-attach failed");
+                    }
+                    logStalls = 0;
+                    linkCheckGap = 2000000000ull;
+                    lastDstsShape = 0xffffffffu;
+                }
             }
         }
     }

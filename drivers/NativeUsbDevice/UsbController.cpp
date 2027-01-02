@@ -490,8 +490,9 @@ constexpr uint32_t kGdscPowerOn = 1u << 31;   // PWR_ON_MASK in gdsc.c
 constexpr uint32_t kGdscSwCollapse = 1u;      // SW_COLLAPSE_MASK in gdsc.c
 }   // namespace
 
-bool Controller::usbPower(char *line, size_t capacity)
+bool Controller::usbPower(char *line, size_t capacity, bool *turnedOn)
 {
+    if (turnedOn) *turnedOn = false;
     if (!gcc_.valid()) {
         snprintf(line, capacity, "usb: no gcc window, usb power unknown");
         return false;
@@ -527,6 +528,7 @@ bool Controller::usbPower(char *line, size_t capacity)
              gcc_.read(kGccSysNocUsb3AxiCbcr), gcc_.read(kGccUsb3PhyAuxCbcr),
              gcc_.read(kGccUsb3PhyPipeCbcr), gcc_.read(kGccUsbPhyCfgAhb2PhyCbcr),
              turned ? ", turned on" : "");
+    if (turnedOn) *turnedOn = turned;
     return (gcc_.read(kGccUsb30Gdscr) & kGdscPowerOn) != 0;
 }
 

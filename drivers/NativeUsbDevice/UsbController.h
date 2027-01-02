@@ -80,7 +80,7 @@ public:
     // Linux's clock driver keeps the USB30 GDSC and the DWC3 branch clocks on; nothing in XNU
     // does. bringUp() calls this first so a collapsed domain or a gated branch is repaired
     // before the state machine runs, and the line says what the registers read.
-    bool usbPower(char *line, size_t capacity);
+    bool usbPower(char *line, size_t capacity, bool *turnedOn = nullptr);
     // Drains the event ring, returning how many events landed in `out`.
     uint32_t poll(Event *out, uint32_t max);
 
