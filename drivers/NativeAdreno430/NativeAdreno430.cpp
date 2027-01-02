@@ -7,18 +7,19 @@
 // gfx3d clock source, the OxiLi CX/GX power domains and branch clocks, the secure page-table pool and
 // restore_sec_cfg(18) for the kgsl SMMU. This driver checks that state and only then:
 //   1. soft-resets the core, the arm of adreno.c:_soft_reset() taken when the regulator was left on -- which
-//      here it is, the loader turned VDD_GFX and the clocks on. A soft reset returns every RBBM register to its
-//      default and, as kgsl's comment says, turns the SP/TP regulator off; that is the state
-//      a4xx_regulator_enable()'s RBBM_POWER_CNTL_IP = 0x778000 expects. Boot 78 wrote it without the reset and
-//      the next RBBM_POWER_STATUS read never came back.
+//      here it is, the loader turned VDD_GFX and the clocks on -- and then does what _soft_reset() does last:
+//      a4xx_regulator_enable(), RBBM_POWER_CNTL_IP = 0x778000 with SW_COLLAPSE clear and a wait for SP/TP to
+//      report power. kgsl's own comment says why the two belong together: "the SP/TP regulator gets turned off
+//      after a soft reset". Boot 78 wrote the value with no reset in front of it and the next RBBM_POWER_STATUS
+//      read never came back; boot 79 wrote it at the tail, so the whole CP bring-up ran on a collapsed SP/TP.
 //   2. runs the A430 branch of mainline a4xx_hw_init, without clock gating and with interrupts masked,
 //   3. gives the command processor a 32 KiB ring and loads the a420 PM4 and PFP images through the AHB window
 //      (CP_ME_RAM_DATA / CP_PFP_UCODE_DATA), then clears ME_HALT. This kernel's a4xx has no
 //      ADRENO_USE_BOOTSTRAP, so that is exactly what kgsl's cold start does here, and what the A430 OnePlus 2
 //      and A418 Lumia 950 ports do. CP_BOOTSTRAP_UCODE only exists once a booter is already in the ME.
 //   4. sends CP_ME_INIT, then two CP_MEM_WRITE and a scratch write, and checks the ring drained and landed.
-//   5. last, with every line above already on the card, writes RBBM_POWER_CNTL_IP = 0x778000 and reads
-//      RBBM_POWER_STATUS once: the access that has never returned, at the tail where it costs nothing.
+//   5. with nativegpu_ldo=2 only: the tail probe, RBBM_POWER_CNTL_IP = 0x778000 and one RBBM_POWER_STATUS read
+//      after everything else, kept because that is boot 79 and its result is worth being able to reproduce.
 // The kgsl SMMU's context bank is left with translation off by TrustZone, so the GPU's addresses are physical:
 // buffers are physically contiguous and below 4 GiB, and a buffer's GPU address ("iova") is its physical address.
 // The SMMU's global registers (0xfdb10000) are never read: CR0 hangs the bus (gputest3).
@@ -468,8 +469,11 @@ bool bringUp()
     // Every behaviour a mismatch could be hiding behind is a boot-arg, so an A/B is a repack (30 s) and not a
     // rebuild: nativegpu_reset=0 skips the soft reset (boot 78's precondition), nativegpu_halt=1 halts the ME
     // with 1 instead of 0xd0000000, nativegpu_probe=0 skips the tail RBBM_POWER_CNTL_IP probe.
-    uint32_t doReset = 1, haltValue = 0, doProbe = 1;
+    uint32_t doReset = 1, haltValue = 0, doProbe = 1, ldo = 1;
     PE_parse_boot_argn("nativegpu_reset", &doReset, sizeof doReset);
+    // nativegpu_ldo=0 never touches RBBM_POWER_CNTL_IP, =1 takes SP/TP out of collapse right after the soft
+    // reset exactly where adreno.c:_soft_reset() does it, =2 leaves boot 79's tail probe as it was.
+    PE_parse_boot_argn("nativegpu_ldo", &ldo, sizeof ldo);
     if (!PE_parse_boot_argn("nativegpu_halt", &haltValue, sizeof haltValue) || haltValue == 0)
         haltValue = 0xd0000000;
     else if (haltValue == 1)
@@ -504,8 +508,27 @@ bool bringUp()
     } else {
         IOLog("NativeAdreno430: soft reset skipped (nativegpu_reset=0)\n");
     }
-    IOLog("NativeAdreno430: after the reset: status 0x%08x power status 0x%08x me cntl 0x%08x ahb error 0x%08x\n",
-          gr(RBBM_STATUS), gr(RBBM_POWER_STATUS), gr(CP_ME_CNTL), gr(RBBM_AHB_ERROR_STATUS));
+    // No RBBM_POWER_STATUS read on this line: that is the access boot 78 never came back from, so it is made
+    // only where kgsl makes it, in the regulator step below.
+    IOLog("NativeAdreno430: after the reset: status 0x%08x me cntl 0x%08x ahb error 0x%08x\n",
+          gr(RBBM_STATUS), gr(CP_ME_CNTL), gr(RBBM_AHB_ERROR_STATUS));
+    // _soft_reset() does not end with the reset. Its last act is gpudev->regulator_enable(), which is
+    // a4xx_regulator_enable(): RBBM_POWER_CNTL_IP = 0x778000 (SW_COLLAPSE = 0) and then wait for SP/TP to
+    // report power, because -- as the comment in _soft_reset puts it -- "the SP/TP regulator gets turned off
+    // after a soft reset". In kgsl everything after that point runs with SP/TP up: a4xx_start(), then the ring
+    // and then the microcode. Boot 78 wrote the same value with no reset in front of it, and boot 79 wrote it
+    // at the very tail, so the whole CP bring-up ran against a collapsed SP/TP. This is the order kgsl uses.
+    if (ldo == 1) {
+        checkpoint("taking SP/TP out of collapse, as _soft_reset does");
+        gw(RBBM_POWER_CNTL_IP, 0x778000);
+        bool on = false;
+        for (int i = 0; i < 2000 && !on; ++i) {
+            on = (gr(RBBM_POWER_STATUS) & kSpTpPwrOn) != 0;
+            if (!on) IODelay(5);
+        }
+        IOLog("NativeAdreno430: sp/tp %s (power status 0x%08x)\n", on ? "on" : "NOT on",
+              gr(RBBM_POWER_STATUS));
+    }
 
     // Ring + store page: contiguous, below 4 GiB, ordinary cached memory kept coherent with flushRange().
     // Boot 21 ran the CP self-test to PASS with this exact descriptor; see the note above flushRange().
@@ -585,16 +608,16 @@ bool bringUp()
           pass ? "PASS, the GPU executes commands" : "FAIL");
     // The access that has never returned, kept for last: with every line above already on the card, take SP/TP
     // out of collapse the way a4xx_regulator_enable() does and read the status once. A wedge here costs nothing.
-    if (doProbe) {
+    if (doProbe && ldo == 2) {
         checkpoint("probing RBBM_POWER_CNTL_IP = 0x778000, last");
         gw(RBBM_POWER_CNTL_IP, 0x778000);
         const uint32_t powerAfter = gr(RBBM_POWER_STATUS);
         IOLog("NativeAdreno430: sp/tp power status 0x%08x: %s\n", powerAfter,
               (powerAfter & kSpTpPwrOn) ? "on" : "NOT on");
     } else {
-        IOLog("NativeAdreno430: SP/TP probe skipped (nativegpu_probe=0)\n");
+        IOLog("NativeAdreno430: tail SP/TP probe skipped (nativegpu_probe=0 or nativegpu_ldo=%u)\n", ldo);
     }
-    if (!pass && doProbe) {
+    if (!pass && doProbe && ldo == 2) {
         // Nothing new is submitted: the ring still holds ME_INIT and the two CP_MEM_WRITE, so if the regulator
         // was the only thing missing the CP drains it by itself now. Say whether it did, in this same boot.
         for (int i = 0; i < 1000 && gr(CP_RB_RPTR) != gWptr; ++i) IOSleep(1);
@@ -605,10 +628,9 @@ bool bringUp()
     if (!pass) {
         // Writes only. Boot 74's read-back of RBBM_POWER_CNTL_IP wedged the AHB bridge: the console stopped
         // at the hw-version line and never came back, so the failure path must not add any new read.
-        IOLog("NativeAdreno430: CP me cntl 0x%08x power status 0x%08x; halting the CP and collapsing SP/TP\n",
-              gr(CP_ME_CNTL), gr(RBBM_POWER_STATUS));
+        IOLog("NativeAdreno430: CP me cntl 0x%08x; halting the CP and collapsing SP/TP\n", gr(CP_ME_CNTL));
         gw(CP_ME_CNTL, 0xd0000000);   // the halt value both boots read at entry
-        gw(RBBM_POWER_CNTL_IP, 0);    // SP/TP back into collapse
+        if (ldo) gw(RBBM_POWER_CNTL_IP, 0);   // SP/TP back into collapse, if this boot took it out
     }
     return pass;
 }

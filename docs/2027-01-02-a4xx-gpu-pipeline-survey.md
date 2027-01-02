@@ -106,3 +106,37 @@ are the software canvas copy racing the MDP scanout, not a GPU render artefact. 
 concrete test (latch before retire, and a real swap timestamp). Do not fold the two investigations together: the
 GPU work is a single log line away from being answerable, and the display work needs its own A/B (`lumiafb_flip`,
 `lumiafb_sync`, `lumiafb_latch`) with the GPU still disabled so the two cannot mask each other.
+## 7. Correction to section 4: `_soft_reset()` is not just the reset (v80)
+
+Reading `adreno.c:_soft_reset()` to the end changes the order in section 4. The function does assert and release
+`RBBM_SW_RESET_CMD`, do the dummy read, and then **call `gpudev->regulator_enable()` as its last act**:
+
+```c
+adreno_writereg(adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, 1);
+adreno_readreg (adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, &reg);
+adreno_writereg(adreno_dev, ADRENO_REG_RBBM_SW_RESET_CMD, 0);
+/* The SP/TP regulator gets turned off after a soft reset */
+if (gpudev->regulator_enable)
+        gpudev->regulator_enable(adreno_dev);      /* a4xx: RBBM_POWER_CNTL_IP = 0x778000, wait SP_TP_PWR_ON */
+```
+
+and `kgsl_pwrctrl_enable()` calls `regulator_enable()` before it, so the two are in sequence on every power-on
+that finds the rail already up. The whole of `a4xx_start()` (VBIF, hysteresis, AHB error reporting, hang detect,
+GMEM base, perf counters, UCHE ways, `CP_DEBUG` with the A430 chicken bit, SP regfile sleep, clock gating,
+protect) and then the ring, the microcode and `CP_ME_INIT` all run **with SP/TP already reporting power**.
+
+So the three arrangements we have tried are:
+
+| Boot | reset | `0x778000` + SP/TP poll | CP bring-up runs with SP/TP |
+| --- | --- | --- | --- |
+| 78 | no | before everything | unknown; the first `RBBM_POWER_STATUS` read never returned |
+| 79 | yes | after everything | **collapsed** — the reset switched the LDO off and nothing turned it back on |
+| 80 | yes | immediately after the reset, as `_soft_reset()` does | **up** — the kgsl order |
+
+This also explains 78 without any new theory: writing `SW_COLLAPSE = 0` into a power FSM that has no reset in
+front of it does not move it, and the status read behind it hangs the AHB bridge rather than returning. The
+lesson that transfers to any a4xx/a5xx port is that these two writes are one operation and must not be split,
+and that the vendor's own comment names the coupling.
+
+`nativegpu_ldo` keeps all three reachable from one binary: `0` never touches the register, `1` (default) is the
+`_soft_reset()` order, `2` is boot 79's tail probe.
