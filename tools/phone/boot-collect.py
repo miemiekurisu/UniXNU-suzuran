@@ -22,7 +22,7 @@ import select
 import termios
 import time
 
-DEFAULT_COMMANDS = ("@@ver", "@@cpu", "@@mem", "@@pipe", "@@pp", "@@chg", "@@fb show")
+DEFAULT_COMMANDS = ("@@ver", "@@ldo", "@@cpu", "@@mem", "@@pipe", "@@pp", "@@chg", "@@fb show")
 
 
 def ports():
