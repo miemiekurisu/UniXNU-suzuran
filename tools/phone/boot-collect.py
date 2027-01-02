@@ -45,8 +45,10 @@ def open_port(path):
 
 
 class Tee:
-    def __init__(self, path):
+    def __init__(self, path, limit):
         self.file = open(path, "ab", buffering=0)
+        self.limit = limit
+        self.bytes = 0
 
     def note(self, text):
         stamp = time.strftime("%H:%M:%S")
@@ -54,6 +56,10 @@ class Tee:
 
     def feed(self, data):
         self.file.write(data)
+        self.bytes += len(data)
+
+    def full(self):
+        return self.bytes >= self.limit
 
 
 def main():
@@ -65,9 +71,11 @@ def main():
     parser.add_argument("--stall", type=float, default=30.0, help="seconds without data before noting a stall")
     parser.add_argument("--commands", nargs="*", default=list(DEFAULT_COMMANDS))
     parser.add_argument("--no-commands", action="store_true")
+    parser.add_argument("--max-bytes", type=int, default=64 << 20,
+                        help="stop once this many bytes of console have been written")
     args = parser.parse_args()
 
-    tee = Tee(args.output)
+    tee = Tee(args.output, args.max_bytes)
     tee.note("start, output %s, %s" % (args.output, "no commands" if args.no_commands else "%d command(s)" % len(args.commands)))
     end = time.time() + args.seconds
     fd = None
@@ -106,9 +114,23 @@ def main():
             except BlockingIOError:
                 pass
             except OSError as exc:
-                tee.note("read error: %s" % exc)
+                # A dead tty reports the same error on every select() until it is closed, and the
+                # first version of this script wrote sixty-four million notes and four gigabytes.
+                tee.note("read error: %s, closing the port" % exc)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+                armed = False
+                tail = b""
+                time.sleep(1.0)
+                continue
             if chunk:
                 tee.feed(chunk)
+                if tee.full():
+                    tee.note("reached %d bytes, stopping" % args.max_bytes)
+                    break
                 last_data = time.time()
                 stalled = False
                 tail = (tail + chunk)[-8192:]
