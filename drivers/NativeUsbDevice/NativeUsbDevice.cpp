@@ -425,6 +425,8 @@ void NativeUsbDevice::run()
     uint32_t linkDead = 0;
     uint32_t deadBlocks = 0;
     uint32_t repowerTries = 0;
+    uint32_t lastDstsShape = 0xffffffffu;
+    uint32_t shapeLogs = 0;
     uint32_t eventsSeen = 0;
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
@@ -542,9 +544,10 @@ void NativeUsbDevice::run()
 
         // A link the host can no longer see has to be re-established from this side: a USB device
         // only appears after it asserts the pull-up, so a halted core (or a PHY that lost its
-        // power) leaves the port empty until the state machine runs again. Three consecutive
-        // zero-speed readings keep a host-initiated re-enumeration from being mistaken for a
-        // dead link, and an all-ones core window is reported as such instead of retried.
+        // power) leaves the port empty until the state machine runs again. A port that is empty
+        // reads zero in every DSTS field while a running high-speed link only reads zero in the
+        // speed field, so "all of DSTS is zero" is the test, and three of those in a row keep a
+        // host-initiated re-enumeration from being mistaken for a dead link.
         uint64_t sinceCheck = 0;
         if (lastLinkCheck != 0) absolutetime_to_nanoseconds(now - lastLinkCheck, &sinceCheck);
         if (controller_.ready() && (lastLinkCheck == 0 || sinceCheck >= linkCheckGap)) {
@@ -552,6 +555,23 @@ void NativeUsbDevice::run()
             linkCheckGap = 2000000000ull;
             const uint32_t dsts = controller_.read(dwc3::kDsts);
             const uint32_t gctl = controller_.read(dwc3::kGctl);
+            // DSTS[2:0] is the negotiated speed and high speed is encoded as zero, so the field on
+            // its own cannot tell a running high-speed link from an empty port: a live link also
+            // fills in the SOF number and the link state. Print every change of shape, because a
+            // link that keeps renegotiating looks exactly like a link that keeps dying in a log
+            // that only records the teardown.
+            const uint32_t shape = dsts & 0x003c0007u;
+            if (shape != lastDstsShape) {
+                lastDstsShape = shape;
+                if (shapeLogs++ < 40) {
+                    char line[160];
+                    snprintf(line, sizeof line,
+                             "usb: dsts %08x speed %u state %u gctl %08x gsts %08x", dsts, dsts & 7u,
+                             (dsts >> 18) & 0xfu, gctl, controller_.read(dwc3::kGsts));
+                    IOLog("NativeUsb: %s\n", line);
+                    queueLine(&queue_, usb::Controller::kStageEnum, line);
+                }
+            }
             if (gctl == 0xffffffffu) {
                 if (++deadBlocks == 1) {
                     char line[160];
@@ -600,7 +620,7 @@ void NativeUsbDevice::run()
                         linkCheckGap = 5000000000ull;
                     }
                 }
-            } else if ((dsts & dwc3::kDstsConnectSpdMask) != 0) {
+            } else if (dsts != 0) {
                 linkDead = 0;
                 deadBlocks = 0;
             } else if (++linkDead >= 3) {
