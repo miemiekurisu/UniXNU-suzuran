@@ -410,11 +410,14 @@ void protectInit()
 // adreno_ringbuffer_cold_start() falls into the else): both images go straight into the ME's and the PFP's
 // instruction RAM through the AHB window at address 0, and only then is ME_HALT cleared. The A430 OnePlus 2 port
 // (Veerhooda) and the A418 Lumia 950 port (TwisstedToast) load the same way and both execute PM4 afterwards.
-bool loadMicrocode()
+bool loadMicrocode(uint32_t haltValue)
 {
     const uint32_t pm4Dwords = sizeof kA420Pm4 / 4 - 1, pfpDwords = sizeof kA420Pfp / 4 - 1;
     checkpoint("loading the PM4 and PFP microcode through the AHB window");
-    gw(CP_ME_CNTL, 0xd0000000);   // ME_HALT, the state the bootloader leaves; nothing fetches while RAM is written
+    // 0xd0000000 is what the bootloader leaves in CP_ME_CNTL and therefore the halt the core comes out of a
+    // reset with; nativegpu_halt=1 writes 1 instead, which is the value the OnePlus 2 port halts with, so the
+    // two can be compared without a rebuild.
+    gw(CP_ME_CNTL, haltValue);
     gw(CP_ME_RAM_WADDR, 0);
     for (uint32_t i = 1; i <= pm4Dwords; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
     gw(CP_PFP_UCODE_ADDR, 0);
@@ -462,6 +465,16 @@ void hwInit()
 
 bool bringUp()
 {
+    // Every behaviour a mismatch could be hiding behind is a boot-arg, so an A/B is a repack (30 s) and not a
+    // rebuild: nativegpu_reset=0 skips the soft reset (boot 78's precondition), nativegpu_halt=1 halts the ME
+    // with 1 instead of 0xd0000000, nativegpu_probe=0 skips the tail RBBM_POWER_CNTL_IP probe.
+    uint32_t doReset = 1, haltValue = 0, doProbe = 1;
+    PE_parse_boot_argn("nativegpu_reset", &doReset, sizeof doReset);
+    if (!PE_parse_boot_argn("nativegpu_halt", &haltValue, sizeof haltValue) || haltValue == 0)
+        haltValue = 0xd0000000;
+    else if (haltValue == 1)
+        haltValue = 1;
+    PE_parse_boot_argn("nativegpu_probe", &doProbe, sizeof doProbe);
     if (!mmss.open(kMmssPhys, kMmssSize)) {
         IOLog("NativeAdreno430: mmss window did not map\n");
         return false;
@@ -481,12 +494,16 @@ bool bringUp()
     // adreno.c:_soft_reset(), the branch taken when the regulator was left on -- the loader leaves it on. The
     // dummy read in between is kgsl's: it gives the reset one AHB cycle to take effect. Everything the CPU wrote
     // into RBBM before this is gone afterwards, so it has to come before hwInit, and it does.
-    checkpoint("asserting the RBBM soft reset");
-    gw(RBBM_SW_RESET_CMD, 1);
-    (void)gr(RBBM_SW_RESET_CMD);
-    gw(RBBM_SW_RESET_CMD, 0);
-    IODelay(100);
-    checkpoint("soft reset released");
+    if (doReset) {
+        checkpoint("asserting the RBBM soft reset");
+        gw(RBBM_SW_RESET_CMD, 1);
+        (void)gr(RBBM_SW_RESET_CMD);
+        gw(RBBM_SW_RESET_CMD, 0);
+        IODelay(100);
+        checkpoint("soft reset released");
+    } else {
+        IOLog("NativeAdreno430: soft reset skipped (nativegpu_reset=0)\n");
+    }
     IOLog("NativeAdreno430: after the reset: status 0x%08x power status 0x%08x me cntl 0x%08x ahb error 0x%08x\n",
           gr(RBBM_STATUS), gr(RBBM_POWER_STATUS), gr(CP_ME_CNTL), gr(RBBM_AHB_ERROR_STATUS));
 
@@ -515,7 +532,7 @@ bool bringUp()
     gw(CP_RB_CNTL, kRbCntl);
     gw(CP_RB_BASE, gRingPhys);
     protectInit();
-    if (!loadMicrocode()) {
+    if (!loadMicrocode(haltValue)) {
         IOLog("NativeAdreno430: the microcode was not loaded; nothing is queued\n");
         gw(CP_ME_CNTL, 0xd0000000);
         gw(RBBM_POWER_CNTL_IP, 0);
@@ -568,12 +585,16 @@ bool bringUp()
           pass ? "PASS, the GPU executes commands" : "FAIL");
     // The access that has never returned, kept for last: with every line above already on the card, take SP/TP
     // out of collapse the way a4xx_regulator_enable() does and read the status once. A wedge here costs nothing.
-    checkpoint("probing RBBM_POWER_CNTL_IP = 0x778000, last");
-    gw(RBBM_POWER_CNTL_IP, 0x778000);
-    const uint32_t powerAfter = gr(RBBM_POWER_STATUS);
-    const bool spTpOn = (powerAfter & kSpTpPwrOn) != 0;
-    IOLog("NativeAdreno430: sp/tp power status 0x%08x: %s\n", powerAfter, spTpOn ? "on" : "NOT on");
-    if (!pass) {
+    if (doProbe) {
+        checkpoint("probing RBBM_POWER_CNTL_IP = 0x778000, last");
+        gw(RBBM_POWER_CNTL_IP, 0x778000);
+        const uint32_t powerAfter = gr(RBBM_POWER_STATUS);
+        IOLog("NativeAdreno430: sp/tp power status 0x%08x: %s\n", powerAfter,
+              (powerAfter & kSpTpPwrOn) ? "on" : "NOT on");
+    } else {
+        IOLog("NativeAdreno430: SP/TP probe skipped (nativegpu_probe=0)\n");
+    }
+    if (!pass && doProbe) {
         // Nothing new is submitted: the ring still holds ME_INIT and the two CP_MEM_WRITE, so if the regulator
         // was the only thing missing the CP drains it by itself now. Say whether it did, in this same boot.
         for (int i = 0; i < 1000 && gr(CP_RB_RPTR) != gWptr; ++i) IOSleep(1);
