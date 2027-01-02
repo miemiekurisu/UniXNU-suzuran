@@ -103,6 +103,9 @@ public:
     bool armSetup();
 
     bool ready() const { return up_; }
+    // The link supervisor in NativeUsbDevice pushes the state machine back through bringUp()
+    // when the host can no longer see the device; bringUp() returns early while up_ is set.
+    void setDown() { up_ = false; }
     // True once the core window answers: the register reads below are only safe after that.
     bool available() const { return core_.valid(); }
 

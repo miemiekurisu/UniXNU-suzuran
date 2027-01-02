@@ -399,6 +399,10 @@ void NativeUsbDevice::run()
     uint32_t stalled = 0;
     uint32_t alive = 0;
     uint32_t spins = 0;
+    uint64_t lastLinkCheck = 0;
+    uint64_t linkCheckGap = 2000000000ull;
+    uint32_t linkDead = 0;
+    uint32_t deadBlocks = 0;
     uint32_t eventsSeen = 0;
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
@@ -506,6 +510,53 @@ void NativeUsbDevice::run()
             IOSleep(1);
         }
 
+        // A link the host can no longer see has to be re-established from this side: a USB device
+        // only appears after it asserts the pull-up, so a halted core (or a PHY that lost its
+        // power) leaves the port empty until the state machine runs again. Three consecutive
+        // zero-speed readings keep a host-initiated re-enumeration from being mistaken for a
+        // dead link, and an all-ones core window is reported as such instead of retried.
+        uint64_t sinceCheck = 0;
+        if (lastLinkCheck != 0) absolutetime_to_nanoseconds(now - lastLinkCheck, &sinceCheck);
+        if (controller_.ready() && (lastLinkCheck == 0 || sinceCheck >= linkCheckGap)) {
+            lastLinkCheck = now;
+            linkCheckGap = 2000000000ull;
+            const uint32_t dsts = controller_.read(dwc3::kDsts);
+            const uint32_t gctl = controller_.read(dwc3::kGctl);
+            if (gctl == 0xffffffffu) {
+                if (++deadBlocks == 1) {
+                    char line[160];
+                    snprintf(line, sizeof line,
+                             "usb: the core window reads all ones (dsts %08x gsts %08x), clock or power is off",
+                             dsts, controller_.read(dwc3::kGsts));
+                    IOLog("NativeUsb: %s\n", line);
+                    queueLine(&queue_, usb::Controller::kStageEnum, line);
+                }
+                linkDead = 0;
+            } else if ((dsts & dwc3::kDstsConnectSpdMask) != 0) {
+                linkDead = 0;
+                deadBlocks = 0;
+            } else if (++linkDead >= 3) {
+                linkDead = 0;
+                char line[160];
+                snprintf(line, sizeof line,
+                         "usb: the link is gone (dsts %08x gctl %08x gsts %08x), reconnecting",
+                         dsts, gctl, controller_.read(dwc3::kGsts));
+                IOLog("NativeUsb: %s\n", line);
+                queueLine(&queue_, usb::Controller::kStageEnum, line);
+                controller_.forgetDataEndpoints();
+                controller_.setDown();
+                if (controller_.bringUp()) {
+                    snprintf(line, sizeof line, "usb: reconnected, dsts %08x",
+                             controller_.read(dwc3::kDsts));
+                    IOLog("NativeUsb: %s\n", line);
+                    queueLine(&queue_, usb::Controller::kStageEnum, line);
+                } else {
+                    IOLog("NativeUsb: the reconnect failed\n");
+                    queueLine(&queue_, usb::Controller::kStageEnum, "usb: the reconnect failed");
+                }
+                linkCheckGap = 5000000000ull;
+            }
+        }
         // The heartbeat runs on the clock, not on idleness: an event storm used to keep `count`
         // non-zero forever, which starved it and left the tunnel silent right after the host
         // opened the port.
