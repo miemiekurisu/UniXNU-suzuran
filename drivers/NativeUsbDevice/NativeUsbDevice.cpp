@@ -47,6 +47,8 @@ extern "C" int native_battery_set_fast_charge(uint32_t mA) __attribute__((weak))
 extern "C" void native_cpu_report(void) __attribute__((weak));
 extern "C" int native_cpu_a57(int on) __attribute__((weak));
 extern "C" uint64_t native_cpu_membench(void) __attribute__((weak));
+// NativeTouch owns the SPMI command channel; absent when it did not load, hence weak.
+extern "C" bool native_spmi_read(uint8_t slave, uint16_t address, uint8_t *value) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -61,7 +63,7 @@ extern volatile uint64_t native_console_ring_head;
 namespace {
 
 constexpr uint32_t kQueuedLines = 24;
-constexpr uint32_t kLineBytes = 160;
+constexpr uint32_t kLineBytes = 224;
 constexpr uint32_t kTunnelBytes = 8192;
 constexpr uint64_t kFastBeatNs = 5000000000ull;    // every five seconds for the first three minutes
 constexpr uint64_t kSlowBeatNs = 60000000000ull;   // then once a minute
@@ -97,6 +99,23 @@ void queueLine(void *context, uint32_t stage, const char *text)
     strlcpy(line.text, text, sizeof line.text);
     queue->head++;
     IOLockUnlock(queue->lock);
+}
+
+// One regulator as a short token: enable bit, status bit (! when it is not ready) and the set
+// point. The USB PHY sits on PM8994 L6 (1.8 V) and L24 (3.075 V), the QMP on L28 (1.0 V), and the
+// loader only turns L28 on, so a rail that reads off here is a rail the link can outlive.
+void appendRegulator(char *out, size_t size, const char *tag, uint16_t base)
+{
+    uint8_t status = 0, vset = 0, enable = 0;
+    const size_t used = strlen(out);
+    if (used + 1 >= size) return;
+    if (native_spmi_read == nullptr || !native_spmi_read(1, base + 0x08, &status) ||
+        !native_spmi_read(1, base + 0x41, &vset) || !native_spmi_read(1, base + 0x46, &enable)) {
+        snprintf(out + used, size - used, " %s ?", tag);
+        return;
+    }
+    snprintf(out + used, size - used, " %s %s%s v%02x", tag, (enable & 0x80) ? "on" : "off",
+             (status & 0x80) ? "" : "!", vset);
 }
 
 // Writes one line straight into the console tunnel, around the console ring: the heartbeat has
@@ -382,7 +401,7 @@ void NativeUsbDevice::run()
         // reset. Three attempts two seconds apart cost six seconds and cover that.
         for (uint32_t attempt = 1; attempt <= 3; attempt++) {
             if (controller_.bringUp()) break;
-            char line[160];
+            char line[224];
             snprintf(line, sizeof line, "usb: bring-up attempt %u of 3 failed", attempt);
             IOLog("NativeUsb: %s\n", line);
             queueLine(&queue_, usb::Controller::kStageCore, line);
@@ -630,10 +649,17 @@ void NativeUsbDevice::run()
                      controller_.read(dwc3::kDalepena),
                      controller_.read(dwc3::kGevntCount(0)) & dwc3::kGevntCountMask,
                      ep0_.configured() ? 1U : 0U, eventsSeen, logSent_);
+            appendRegulator(line, sizeof line, "l6", 0x4500);
+            appendRegulator(line, sizeof line, "l24", 0x5700);
+            appendRegulator(line, sizeof line, "l28", 0x5b00);
             queueLine(&queue_, usb::Controller::kStageEnum, line);
-            char beat[192];
-            snprintf(beat, sizeof beat, "[usb] beat %u ev %u tx %u loop %llu ms\r\n",
+            char beat[224];
+            snprintf(beat, sizeof beat, "[usb] beat %u ev %u tx %u loop %llu ms",
                      alive, eventsSeen, logSent_, loopGapMs);
+            appendRegulator(beat, sizeof beat, "l6", 0x4500);
+            appendRegulator(beat, sizeof beat, "l24", 0x5700);
+            appendRegulator(beat, sizeof beat, "l28", 0x5b00);
+            strlcat(beat, "\r\n", sizeof beat);
             tunnelDirect(&queue_, beat);
             eventsSeen = 0;
         }
@@ -696,7 +722,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -819,6 +845,41 @@ void NativeUsbDevice::handleCommand(char *line)
             const uint64_t mibs = native_cpu_membench();
             if (mibs != 0) reply("@@ mem: %llu MiB/s (8 MiB copy, read + write)\r\n", mibs);
             else reply("@@ mem: could not allocate the buffers\r\n");
+        }
+    } else if (strcmp(command, "ldo") == 0) {
+        uint16_t bases[8];
+        uint32_t count = 0;
+        char *a = nextToken(&cursor);
+        if (a == nullptr) {
+            bases[count++] = 0x4500;   // L6, the PHY's 1.8 V
+            bases[count++] = 0x5700;   // L24, the PHY's 3.075 V
+            bases[count++] = 0x5b00;   // L28, the QMP's 1.0 V
+        }
+        while (a != nullptr && count < 8) {
+            uint32_t base = 0;
+            if (!parseHex(a, &base)) {
+                reply("@@ ldo: usage: @@ldo [<pm8994 rail base, hex>...]\r\n");
+                return;
+            }
+            bases[count++] = static_cast<uint16_t>(base);
+            a = nextToken(&cursor);
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t type = 0, subtype = 0, status = 0, range = 0, vset = 0, mode = 0, enable = 0;
+            if (native_spmi_read == nullptr || !native_spmi_read(1, bases[i] + 0x04, &type) ||
+                !native_spmi_read(1, bases[i] + 0x05, &subtype) ||
+                !native_spmi_read(1, bases[i] + 0x08, &status) ||
+                !native_spmi_read(1, bases[i] + 0x40, &range) ||
+                !native_spmi_read(1, bases[i] + 0x41, &vset) ||
+                !native_spmi_read(1, bases[i] + 0x45, &mode) ||
+                !native_spmi_read(1, bases[i] + 0x46, &enable)) {
+                reply("@@ ldo %04x: SPMI read failed\r\n", bases[i]);
+                continue;
+            }
+            reply("@@ ldo %04x: type %02x/%02x status %02x %s range %u vset %02x mode %02x "
+                  "enable %02x %s\r\n", bases[i], type, subtype, status,
+                  (status & 0x80) ? "ready" : "not-ready", range, vset, mode, enable,
+                  (enable & 0x80) ? "on" : "off");
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;
