@@ -72,7 +72,7 @@ constexpr uint32_t RBBM_HW_VERSION = 0x0000, RBBM_SW_RESET_CMD = 0x0022, RBBM_CL
     RBBM_GPU_BUSY_MASKED = 0x017a, RBBM_INT_0_STATUS = 0x017d, RBBM_AHB_ERROR_STATUS = 0x018f, RBBM_STATUS = 0x0191,
     RBBM_POWER_STATUS = 0x01b0, RBBM_WAIT_IDLE_CLOCKS_CTL2 = 0x01b8, CP_RB_BASE = 0x0200, CP_RB_CNTL = 0x0201,
     CP_RB_RPTR = 0x0204, CP_RB_WPTR = 0x0205, CP_PFP_UCODE_ADDR = 0x0223, CP_PFP_UCODE_DATA = 0x0224,
-    CP_ME_RAM_WADDR = 0x0225, CP_ME_RAM_DATA = 0x0227, CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
+    CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
     CP_PROTECT_CTRL = 0x0250, CP_PROTECT_REG_0 = 0x0240, CP_PROTECT_REG_10 = 0x0251, CP_ME_STATUS = 0x04d1,
     CP_PROTECT_STATUS = 0x04da, RB_GMEM_BASE_ADDR = 0x0cc0, RBBM_SP_REGFILE_SLEEP_CNTL_0 = 0x0099,
     RBBM_SP_REGFILE_SLEEP_CNTL_1 = 0x009a,
@@ -85,7 +85,7 @@ constexpr uint32_t kRingBytes = 0x8000, kRingDwords = kRingBytes / 4;
 constexpr uint32_t kRbCntl = 0x0800000c;   // exactly a3xx_rb_init: ilog2(32 KiB >> 3) = 12, no RPTR shadow
 // pm4 opcodes and events (adreno_pm4.xml)
 constexpr uint32_t CP_WAIT_FOR_IDLE = 0x26, CP_MEM_WRITE = 0x3d, CP_INDIRECT_BUFFER_PFE = 0x3f, CP_EVENT_WRITE = 0x46,
-    CP_ME_INIT = 0x48;
+    CP_ME_INIT = 0x48, CP_REG_RMW = 0x21, CP_INTERRUPT = 0x40, CP_BOOTSTRAP_UCODE = 0x6f;
 constexpr uint32_t CACHE_FLUSH_TS = 4, HLSQ_FLUSH = 7;
 constexpr uint32_t pkt0(uint32_t reg, uint32_t count) { return ((count - 1) << 16) | (reg & 0x7fff); }
 constexpr uint32_t pkt3(uint32_t opcode, uint32_t count) { return 0xc0000000u | ((count - 1) << 16) | (opcode << 8); }
@@ -407,27 +407,55 @@ void protectInit()
     }
 }
 
-// a4xx cold start, the path this core's own kernel takes (adreno_a4xx.c has no ADRENO_USE_BOOTSTRAP, so
-// adreno_ringbuffer_cold_start() falls into the else): both images go straight into the ME's and the PFP's
-// instruction RAM through the AHB window at address 0, and only then is ME_HALT cleared. The A430 OnePlus 2 port
-// (Veerhooda) and the A418 Lumia 950 port (TwisstedToast) load the same way and both execute PM4 afterwards.
+// A4xx cannot have the PFP fetch while its instruction RAM is loading, so the CPU's direct writes to
+// CP_PFP_UCODE_DATA and CP_ME_RAM_DATA in earlier builds never reached anything the ME executed: the ring
+// still drained (rptr == wptr) while CP_SCRATCH_REG2 stayed 0, which is exactly what a bootstrap ROM that
+// skips packets it does not recognise looks like.  kgsl's _ringbuffer_bootstrap_ucode() loads the same two
+// images the other way round: park the PFP in the one-instruction loop "mvc (ME), (ringbuffer)" (word 0x400
+// of the PFP's instruction RAM, 0x6f0009), start the ME's bootstrap ROM, and hand both images over in one
+// CP_BOOTSTRAP_UCODE packet that the ME copies out of the ring.  The packet ends with a CP_REG_RMW on
+// CP_RB_WPTR (+2) and a CP_INTERRUPT, and the submit stops two dwords short so that the RMW, not the CPU's
+// wptr, moves the CP onto the interrupt packet.  a420_pfp.fw is 0x4ff087, later than the 0x4ff083 the a430
+// gpucore asks for before it uses this path (adreno-gpulist.h).
 bool loadMicrocode(uint32_t haltValue)
 {
-    const uint32_t pm4Dwords = sizeof kA420Pm4 / 4 - 1, pfpDwords = sizeof kA420Pfp / 4 - 1;
-    checkpoint("loading the PM4 and PFP microcode through the AHB window");
+    constexpr uint32_t kPfpLoopWord = 0x400, kPfpLoopMvc = 0x6f0009;
+    const uint32_t pm4Words = sizeof kA420Pm4 / 4, pfpWords = sizeof kA420Pfp / 4;
+    const uint32_t pm4Payload = pm4Words - 1, pfpPayload = pfpWords - 1;
+    const uint32_t payload = pm4Payload + pfpPayload + 4;   // two size/address pairs and both images
+    checkpoint("parking the PFP and starting the ME's bootstrap ROM");
     // 0xd0000000 is what the bootloader leaves in CP_ME_CNTL and therefore the halt the core comes out of a
-    // reset with; nativegpu_halt=1 writes 1 instead, which is the value the OnePlus 2 port halts with, so the
-    // two can be compared without a rebuild.
+    // reset with; nativegpu_halt=1 writes 1 instead, the value the OnePlus 2 port halts with.
     gw(CP_ME_CNTL, haltValue);
-    gw(CP_ME_RAM_WADDR, 0);
-    for (uint32_t i = 1; i <= pm4Dwords; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
-    gw(CP_PFP_UCODE_ADDR, 0);
-    for (uint32_t i = 1; i <= pfpDwords; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
-    gw(CP_ME_CNTL, 0);            // clear ME_HALT: the ME starts fetching what was just written
-    IODelay(100);
-    IOLog("NativeAdreno430: microcode pm4 %u pfp %u dwords in, me cntl 0x%08x status 0x%08x ahb error 0x%08x\n",
-          pm4Dwords, pfpDwords, gr(CP_ME_CNTL), gr(RBBM_STATUS), gr(RBBM_AHB_ERROR_STATUS));
-    return true;
+    gw(CP_PFP_UCODE_ADDR, kPfpLoopWord);
+    gw(CP_PFP_UCODE_DATA, kPfpLoopMvc);
+    gw(CP_ME_CNTL, 0);            // ME_HALT off: the bootstrap ROM runs, and it is what reads the packet below
+    const uint32_t start = gWptr;
+    emit(pkt3(CP_BOOTSTRAP_UCODE, payload));
+    emit(pfpPayload);
+    emit(0);
+    emit(pm4Payload);
+    emit(0);
+    for (uint32_t i = 1; i < pm4Words; ++i) emit(kA420Pm4[i]);
+    for (uint32_t i = 1; i < pfpWords; ++i) emit(kA420Pfp[i]);
+    emit(pkt3(CP_REG_RMW, 3));
+    emit(0x20000000 | CP_RB_WPTR);
+    emit(0xffffffff);
+    emit(0x00000002);
+    emit(pkt3(CP_INTERRUPT, 1));
+    emit(0);
+    const uint32_t end = gWptr;
+    IOLog("NativeAdreno430: bootstrap: ring %u..%u, pm4 %u pfp %u dwords, pm4 0x%08x pfp 0x%08x\n", start, end,
+          pm4Payload, pfpPayload, kA420Pm4[1], kA420Pfp[5]);
+    flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
+    gw(CP_RB_WPTR, (end + kRingDwords - 2) % kRingDwords);   // everything but the CP_INTERRUPT
+    const bool idle = waitIdle(3000, "microcode bootstrap");
+    gw(CP_DEBUG, 1u << 25);   // chicken bit off once the bootstrap idled, as adreno_ringbuffer.c does
+    const bool ok = idle && gr(CP_RB_RPTR) == end;
+    IOLog("NativeAdreno430: bootstrap %s: rptr 0x%x wptr 0x%x end 0x%x, me status 0x%08x ahb error 0x%08x\n",
+          ok ? "done" : "did not complete", gr(CP_RB_RPTR), gr(CP_RB_WPTR), end, gr(CP_ME_STATUS),
+          gr(RBBM_AHB_ERROR_STATUS));
+    return ok;
 }
 void hwInit()
 {
@@ -561,7 +589,6 @@ bool bringUp()
         gw(RBBM_POWER_CNTL_IP, 0);
         return false;
     }
-    gw(CP_DEBUG, 1u << 25);   // DEFAULT & ~(1 << 14): the chicken bit only has to cover the bootstrap
 
     // a3xx_rb_init() is the ME init for a4xx too (adreno_a4xx.c: .rb_init = a3xx_rb_init). Word 14 carries
     // 0x20000000, "enable protected mode registers for A3XX/A4XX". The ring continues where the bootstrap
@@ -652,7 +679,13 @@ OSDefineMetaClassAndStructors(NativeAdreno430, IOService)
 void NativeAdreno430::bringUpThread(void *self, wait_result_t)
 {
     NativeAdreno430 *service = static_cast<NativeAdreno430 *>(self);
-    IOSleep(10000);
+    // nativegpu_at=MS moves the bring-up in time. The default runs it ten seconds in, after NativeTouch and
+    // NativeCpuClock; a much later start is worth being able to ask for, because nothing here votes for the
+    // GPU's power domain once the loader has handed over, so a domain the RPM has collapsed again by the time
+    // the thread runs is indistinguishable from a register that does not answer.
+    uint32_t at = 10000;
+    PE_parse_boot_argn("nativegpu_at", &at, sizeof at);
+    IOSleep(at);
     if (bringUp()) {
         gReady = true;
         service->setProperty("GPU", "Adreno 430");
@@ -683,7 +716,7 @@ bool NativeAdreno430::start(IOService *provider)
         return true;
     }
     thread_deallocate(thread);
-    IOLog("NativeAdreno430: bring-up in 10 s\n");
+    IOLog("NativeAdreno430: bring-up scheduled, nativegpu_at default 10000 ms\n");
     return true;
 }
 
