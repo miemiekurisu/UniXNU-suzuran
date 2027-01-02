@@ -103,6 +103,23 @@ software path keeps improving meanwhile.
    before touching OCMEM.
 4. OCMEM multi-key RPM request, then `NativeAdreno430` may take the 1.5 MB GMEM partition.
 
+## 7. Not planned yet, and where the drivers are
+
+For when the UI is fast enough that the rest matters. All paths verified in the same tree:
+
+- audio: `sound/soc/msm/msm8994.c` (the machine driver) and `sound/soc/codecs/wcd9330.c` + tables
+  (the codec). This is an ASoC graph; porting it means an XNU audio family on top of the LPASS
+  Slimbus/AVTIMER, which is its own project.
+- camera: `drivers/media/platform/msm/camera_v2/` (ISP, CSID, CCI, JPEG, FD) plus the sensor
+  drivers; the main sensor on this handset is the IMX300. Very large; not a near-term goal.
+- WiFi: `drivers/net/wireless/bcmdhd/` over SDIO (bcmsdh_sdmmc). The firmware blobs come from the
+  stock `/vendor/firmware`; neither the blobs nor a mac80211-style wrapper exist on the iOS side.
+- sensors: the tree carries several (`bma2x2` accelerometer, `akm09911` compass, `cm36283`
+  proximity/light); the kitakami dtsi names the exact set on this board.
+
+None of these block "iOS feels like an iPhone"; CPU clocks, DDR, the GL route and the display
+finish first.
+
 ## Images
 
 - v60 (`@@cpu`, KiB/s labels): `loader-xnu-full33-sumire-v60.img` sha256
