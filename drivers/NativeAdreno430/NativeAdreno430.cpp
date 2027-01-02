@@ -13,10 +13,11 @@
 //      after a soft reset". Boot 78 wrote the value with no reset in front of it and the next RBBM_POWER_STATUS
 //      read never came back; boot 79 wrote it at the tail, so the whole CP bring-up ran on a collapsed SP/TP.
 //   2. runs the A430 branch of mainline a4xx_hw_init, without clock gating and with interrupts masked,
-//   3. gives the command processor a 32 KiB ring and loads the a420 PM4 and PFP images through the AHB window
-//      (CP_ME_RAM_DATA / CP_PFP_UCODE_DATA), then clears ME_HALT. This kernel's a4xx has no
-//      ADRENO_USE_BOOTSTRAP, so that is exactly what kgsl's cold start does here, and what the A430 OnePlus 2
-//      and A418 Lumia 950 ports do. CP_BOOTSTRAP_UCODE only exists once a booter is already in the ME.
+//   3. gives the command processor a 32 KiB ring and loads the a420 PM4 and PFP images the way kgsl's
+//      adreno_ringbuffer_cold_start() does on this a430: the dispatcher+booter stubs of both images go in
+//      through the CPU windows (CP_ME_RAM_DATA / CP_PFP_UCODE_DATA), the PFP is parked in its mvc (ME),
+//      (ringbuffer) loop, CP_ME_CNTL is cleared and the full images follow in one CP_BOOTSTRAP_UCODE packet
+//      that the ME copies out of the ring. Boot 84 sent the packet without the stubs and the ME wedged.
 //   4. sends CP_ME_INIT, then two CP_MEM_WRITE and a scratch write, and checks the ring drained and landed.
 //   5. with nativegpu_ldo=2 only: the tail probe, RBBM_POWER_CNTL_IP = 0x778000 and one RBBM_POWER_STATUS read
 //      after everything else, kept because that is boot 79 and its result is worth being able to reproduce.
@@ -72,7 +73,7 @@ constexpr uint32_t RBBM_HW_VERSION = 0x0000, RBBM_SW_RESET_CMD = 0x0022, RBBM_CL
     RBBM_GPU_BUSY_MASKED = 0x017a, RBBM_INT_0_STATUS = 0x017d, RBBM_AHB_ERROR_STATUS = 0x018f, RBBM_STATUS = 0x0191,
     RBBM_POWER_STATUS = 0x01b0, RBBM_WAIT_IDLE_CLOCKS_CTL2 = 0x01b8, CP_RB_BASE = 0x0200, CP_RB_CNTL = 0x0201,
     CP_RB_RPTR = 0x0204, CP_RB_WPTR = 0x0205, CP_PFP_UCODE_ADDR = 0x0223, CP_PFP_UCODE_DATA = 0x0224,
-    CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
+    CP_ME_RAM_WADDR = 0x0225, CP_ME_RAM_DATA = 0x0227, CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
     CP_PROTECT_CTRL = 0x0250, CP_PROTECT_REG_0 = 0x0240, CP_PROTECT_REG_10 = 0x0251, CP_ME_STATUS = 0x04d1,
     CP_PROTECT_STATUS = 0x04da, RB_GMEM_BASE_ADDR = 0x0cc0, RBBM_SP_REGFILE_SLEEP_CNTL_0 = 0x0099,
     RBBM_SP_REGFILE_SLEEP_CNTL_1 = 0x009a,
@@ -407,29 +408,40 @@ void protectInit()
     }
 }
 
-// A4xx cannot have the PFP fetch while its instruction RAM is loading, so the CPU's direct writes to
-// CP_PFP_UCODE_DATA and CP_ME_RAM_DATA in earlier builds never reached anything the ME executed: the ring
-// still drained (rptr == wptr) while CP_SCRATCH_REG2 stayed 0, which is exactly what a bootstrap ROM that
-// skips packets it does not recognise looks like.  kgsl's _ringbuffer_bootstrap_ucode() loads the same two
-// images the other way round: park the PFP in the one-instruction loop "mvc (ME), (ringbuffer)" (word 0x400
-// of the PFP's instruction RAM, 0x6f0009), start the ME's bootstrap ROM, and hand both images over in one
-// CP_BOOTSTRAP_UCODE packet that the ME copies out of the ring.  The packet ends with a CP_REG_RMW on
-// CP_RB_WPTR (+2) and a CP_INTERRUPT, and the submit stops two dwords short so that the RMW, not the CPU's
-// wptr, moves the CP onto the interrupt packet.  a420_pfp.fw is 0x4ff087, later than the 0x4ff083 the a430
-// gpucore asks for before it uses this path (adreno-gpulist.h).
+// A4xx cannot have the PFP fetch while its instruction RAM is loading, and the ME cannot parse a
+// CP_BOOTSTRAP_UCODE packet until the dispatcher+booter stub of each image is already in its instruction
+// RAM.  kgsl's cold start (adreno_ringbuffer.c:adreno_ringbuffer_cold_start) writes pm4_bstrp_size+1 dwords
+// of PM4 and pfp_bstrp_size+1 dwords of PFP through the CPU windows (CP_ME_RAM_WADDR/DATA and
+// CP_PFP_UCODE_ADDR/DATA) with the ME halted, parks the PFP in the one-instruction loop
+// "mvc (ME), (ringbuffer)" (word 0x400 of its IRAM, 0x6f0009), clears CP_ME_CNTL and hands both full
+// images, from index 1, over in one CP_BOOTSTRAP_UCODE packet that the ME copies out of the ring.  Boot 84
+// sent the packet but skipped the stubs and the ME wedged as soon as it was unhalted.  The packet ends
+// with a CP_REG_RMW on CP_RB_WPTR (+2) and a CP_INTERRUPT, and the submit stops two dwords short so that
+// the RMW, not the CPU's wptr, moves the CP onto the interrupt packet.  a430 asks for pfp_bstrp_size 0x28
+// with PFP version >= 0x4ff083 (adreno-gpulist.h); a420_pfp.fw here is 0x4ff087 and the PM4 stub is 0x06
+// in both entries.
 bool loadMicrocode(uint32_t haltValue)
 {
-    constexpr uint32_t kPfpLoopWord = 0x400, kPfpLoopMvc = 0x6f0009;
+    constexpr uint32_t kPfpLoopWord = 0x400, kPfpLoopMvc = 0x6f0009, kPm4Stub = 0x06, kPfpStub = 0x28;
     const uint32_t pm4Words = sizeof kA420Pm4 / 4, pfpWords = sizeof kA420Pfp / 4;
     const uint32_t pm4Payload = pm4Words - 1, pfpPayload = pfpWords - 1;
     const uint32_t payload = pm4Payload + pfpPayload + 4;   // two size/address pairs and both images
-    checkpoint("parking the PFP and starting the ME's bootstrap ROM");
     // 0xd0000000 is what the bootloader leaves in CP_ME_CNTL and therefore the halt the core comes out of a
     // reset with; nativegpu_halt=1 writes 1 instead, the value the OnePlus 2 port halts with.
     gw(CP_ME_CNTL, haltValue);
+    checkpoint("loading the PM4 and PFP bootstrap stubs");
+    // adreno_ringbuffer_cold_start(): with the ME held halted, the first pm4_bstrp_size and pfp_bstrp_size
+    // dwords of each image (the dispatcher and the booter) go into the instruction RAMs through the CPU
+    // windows.  Only then does the ME understand CP_BOOTSTRAP_UCODE; the packet below rewrites both RAMs
+    // from index 1 with the full images anyway.
+    gw(CP_ME_RAM_WADDR, 0);
+    for (uint32_t i = 1; i <= kPm4Stub; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
+    gw(CP_PFP_UCODE_ADDR, 0);
+    for (uint32_t i = 1; i <= kPfpStub; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
+    checkpoint("parking the PFP and starting the ME's booter");
     gw(CP_PFP_UCODE_ADDR, kPfpLoopWord);
     gw(CP_PFP_UCODE_DATA, kPfpLoopMvc);
-    gw(CP_ME_CNTL, 0);            // ME_HALT off: the bootstrap ROM runs, and it is what reads the packet below
+    gw(CP_ME_CNTL, 0);            // ME_HALT off: the booter runs, and it is what reads the packet below
     const uint32_t start = gWptr;
     emit(pkt3(CP_BOOTSTRAP_UCODE, payload));
     emit(pfpPayload);
@@ -445,16 +457,28 @@ bool loadMicrocode(uint32_t haltValue)
     emit(pkt3(CP_INTERRUPT, 1));
     emit(0);
     const uint32_t end = gWptr;
-    IOLog("NativeAdreno430: bootstrap: ring %u..%u, pm4 %u pfp %u dwords, pm4 0x%08x pfp 0x%08x\n", start, end,
-          pm4Payload, pfpPayload, kA420Pm4[1], kA420Pfp[5]);
+    IOLog("NativeAdreno430: bootstrap: ring %u..%u, pm4 %u pfp %u dwords (stubs %u/%u), pm4 0x%08x pfp 0x%08x\n",
+          start, end, pm4Payload, pfpPayload, kPm4Stub, kPfpStub, kA420Pm4[1], kA420Pfp[5]);
     flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
     gw(CP_RB_WPTR, (end + kRingDwords - 2) % kRingDwords);   // everything but the CP_INTERRUPT
+    // Boot 84 lost this thread inside one of the accesses below and the console could only show that
+    // "bootstrap: ring ..." was the last line, so each step gets a line of its own: the one before a
+    // silent gap names the register that did not answer.
+    IOLog("NativeAdreno430: bootstrap submitted (wptr 0x%x), polling\n", (end + kRingDwords - 2) % kRingDwords);
     const bool idle = waitIdle(3000, "microcode bootstrap");
+    IOLog("NativeAdreno430: bootstrap poll returned %d\n", idle ? 1 : 0);
     gw(CP_DEBUG, 1u << 25);   // chicken bit off once the bootstrap idled, as adreno_ringbuffer.c does
-    const bool ok = idle && gr(CP_RB_RPTR) == end;
+    IOLog("NativeAdreno430: chicken bit cleared, reading rptr\n");
+    const uint32_t rptr = gr(CP_RB_RPTR);
+    IOLog("NativeAdreno430: rptr 0x%x, reading wptr\n", rptr);
+    const uint32_t wptrNow = gr(CP_RB_WPTR);
+    IOLog("NativeAdreno430: wptr 0x%x, reading me status\n", wptrNow);
+    const uint32_t meStatus = gr(CP_ME_STATUS);
+    IOLog("NativeAdreno430: me status 0x%08x, reading ahb error\n", meStatus);
+    const uint32_t ahbError = gr(RBBM_AHB_ERROR_STATUS);
+    const bool ok = idle && rptr == end;
     IOLog("NativeAdreno430: bootstrap %s: rptr 0x%x wptr 0x%x end 0x%x, me status 0x%08x ahb error 0x%08x\n",
-          ok ? "done" : "did not complete", gr(CP_RB_RPTR), gr(CP_RB_WPTR), end, gr(CP_ME_STATUS),
-          gr(RBBM_AHB_ERROR_STATUS));
+          ok ? "done" : "did not complete", rptr, wptrNow, end, meStatus, ahbError);
     return ok;
 }
 void hwInit()
