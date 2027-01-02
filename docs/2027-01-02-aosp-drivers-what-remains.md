@@ -136,3 +136,8 @@ finish first.
 - v61 (adds `@@mem` and repeats `@@cpu a57 1` as a confirmation): `loader-xnu-full33-sumire-v61.img`
   sha256 `880d913988357eda13487561b26cb8afcae9a84e5df0500ce531d6bc591a7333`,
   kernel `a1d1a951bed81bc3cfee92d2490eb45a97ce24821492b5c4d50f055b506be687`.
+- v62 (loader v35, same kernel, adds the BIMC `LONG_MAX` vote): `loader-xnu-full33-sumire-v62.img`
+  sha256 `a97dc66ff8b6dcc28d97eda46d2fc2e774b5839c9f8aa15556dbc9fe19415391`; the loader is
+  `Image-loader-v35-sumire` sha256
+  `70a7c9d4ddec0989e8591adb3a2d48e3ded975c7d98ccd8d8dcc5eb2cbcef124`. Details in
+  `2027-01-02-v62-bimc-vote.md`.

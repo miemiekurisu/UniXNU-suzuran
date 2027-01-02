@@ -58,6 +58,15 @@ pixels. `MAX_UPSCALE_RATIO` is 20, so 1.44x is far inside the limit. The rest of
 `SRC_SIZE 0x000` (the rectangle inside it), `OUT_SIZE 0x00C` (the destination rectangle), `SRC_XY
 0x008`, `OUT_XY 0x010`, `SRC_YSTRIDE0 0x024`.
 
+`INIT_PHASE_X/Y = 0` was checked against the vendor driver, not assumed. The `(phase_step -
+1.0) / 2` formula in `mdss_mdp_pp.c:mdss_mdp_hscl_setup()` belongs to the MDP v2.0 VIG horizontal
+scaler; `mdss_mdp_scale_setup()` uses the QSEED2 common path on this MDP. For a non-VIG pipe,
+`mdss_mdp_overlay.c:__mdss_mdp_overlay_setup_scaling()` does `memset(&pipe->scale, 0, ...)` and
+computes only `phase_step_x/y`, so `init_phase_x/y` stay zero unless userspace explicitly supplies
+pixel extension. `SCALE_CONFIG = 0x00050503` is likewise exact: bits 0/1 enable X/Y scaling and
+`MDSS_MDP_SCALE_FILTER_BIL << 8/10/16/18` places bilinear on RGB and alpha. This is the vendor's
+`src_w <= dst_w` and `src_h <= dst_h` branch.
+
 What that buys, per presented frame of the iPhone 8 identity (canvas 750x1334, panel 1080x1920):
 
 | path | CPU stores a frame | per-pixel work |

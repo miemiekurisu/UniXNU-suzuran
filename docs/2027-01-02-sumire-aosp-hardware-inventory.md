@@ -41,15 +41,45 @@ description because the stock firmware runs this exact code.
   clock is high; at 630 the DT asks for 12.7 GB/s of DDR. OCMEM is still optional (bandwidth and
   latency, not execution).
 
-## Display: seven panel nodes, one init sequence in use
+## Display: seven panel nodes, selected by GPIO 56 plus an ADC voltage
 
-- `dsi-panel-sumire.dtsi` carries JDI Novatek and Sharp Novatek families with several revisions
-  (panel names "7", "9", "2", "3", "4", "default"); all are `dsi_cmd_mode`, 1080x1920, 24 bpp,
-  four lanes, 60 fps in the DT, t-clk 0x21/0x2B.
-- The common timing is h-front 56, h-back 8, h-pulse 8, v-front 233, v-back 8, v-pulse 2, which
-  gives vtotal 2163, the value our driver programs. The driver carries one init sequence and
-  this unit displays correctly, so that sequence matches this unit's panel; the other revisions
-  are not exercised.
+- `dsi-panel-sumire.dtsi` carries JDI Novatek, LGD Novatek, Sharp Novatek and AUO Novatek
+  families: panel names "7", "9", "2", "3", "4", and two "default" fallbacks. All are
+  `dsi_cmd_mode`, 1080x1920, 24 bpp, four lanes, 60 fps in the DT, t-clk 0x21/0x2B, and all
+  share h-front 56, h-back 8, h-pulse 8, v-front 233, v-back 8, v-pulse 2 (vtotal 2163).
+- `mdss_dsi_panel_driver.c:mdss_dsi_panel_parse_dt()` reads `somc,dric-gpio` (GPIO 56) as
+  `somc,lcd-id`, compares the kernel cmdline `lcdid_adc=` value (microvolts, scaled by
+  `somc,mul-channel-scaling = <3>`) against each node's `somc,lcd-id-adc` range, and instantiates
+  the matching node. The board's table is:
+
+| node | family | lcd-id | ADC range (uV) | display-clock | driver-ic vbp/vfp |
+|---|---|---|---|---|---|
+| "7" | JDI Novatek | 1 | 353000-414000 | 16660000 | 8 / 8 |
+| "9" | LGD Novatek | 1 | 0-57000 | 16660000 | 4 / 10 |
+| "2" | LGD Novatek | 1 | 1420000-1594000 | 16660000 | 4 / 10 |
+| "3" | Sharp Novatek | 1 | 1236000-1395000 | 16660000 | 6 / 2 |
+| "4" | AUO Novatek | 1 | 1087000-1231000 | 16660000 | 48 / 6 |
+| "default" | GPIO 0 / 1 | 0 / 1 | 0-0x7fffffff | - | - |
+
+- Our loader uses node "7"'s init sequence verbatim (`initcmds[]` in `loader-v20-sumire.c`) and
+  this unit displays correctly, so the ADC-selected panel here is JDI Novatek "7". A future loader
+  can parse `lcdid_adc=` from `/chosen` and log the selected node instead of assuming it.
+- All sumire init sequences contain `39 01 00 00 00 00 03 44 03 00`: DCS 0x44 with
+  `{0x03, 0x00}` sets the panel's TE output row to **768**. The vendor driver rewrites that
+  command through `somc,te-c-mode-pos = <3 1>`: below `somc,fps-threshold = <47400>` (47.4 fps)
+  it sends `{0x04, 0xFF}`, moving TE to row **1279** (45 fps). We run the pipe at 30 Hz but never
+  send the 45 fps form, so our TE remains at 768.
+- AOSP's TE-pin default is `sync_cfg_height = 0xfff0`, `vsync_init_val = yres = 1920`,
+  `start_pos = 1920`, `rd_ptr_irq = 1921`, exactly the window our loader programs
+  (`1920/1921/1925`). The TE row at 768 and the read pointer at 1920 are therefore a
+  vendor-validated pair; `lumiafbtelock=0` (the free-running 19.2 MHz counter, without BIT(20))
+  is the conservative default. If `lumiafbtelock=1` is ever tried, send `44 04 FF` first so the
+  lock's TE row matches the 30 Hz path.
+- QSEED2 on this MDP is not the MDP v2.0 horizontal scaler: `mdss_mdp_scale_setup()` takes the
+  non-VIG path, and `mdss_mdp_overlay.c` clears `pipe->scale` before computing only the phase
+  steps. `INIT_PHASE_X/Y` are therefore **0** unless userspace supplies pixel extension, which
+  is exactly what `NativeDisplay::pipeGeometry()` writes. `SCALE_CONFIG = 0x00050503` is also
+  bit-for-bit the vendor RGB upscale value: X/Y enable plus bilinear filters at bits 8/10/16/18.
 - The UI flicker is not a missing driver: in cmd mode the panel scans out while the AP writes.
   A partial frame write therefore shows as a band. The levers are `@@scale` (pipe scaler vs CPU
   fitted copy), dirty-rectangle updates and TE-synced flips; all are in `NativeDisplay`.
