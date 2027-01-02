@@ -462,11 +462,13 @@ void NativeSdhci::setupDdr()
     const uint64_t bytes = static_cast<uint64_t>(kChunks) * kMaxDmaBlocks * lumia950::kLogicalBlockBytes;
     IOLog("NativeSdhci: DDR52 on (attempt %u of %u): 16 MiB at %llu KB/s (SDR %llu KB/s), reads match%s\n",
           attempt + 1, kDdrAttempts,
-          bytes * 1000000 / (ddrNs ? ddrNs : 1), bytes * 1000000 / (sdrNs ? sdrNs : 1),
+          bytes * 1000000000ull / (ddrNs ? ddrNs : 1) / 1024,
+          bytes * 1000000000ull / (sdrNs ? sdrNs : 1) / 1024,
           wrote ? ", a write verified in both modes" : " (writes not tested)");
     char line[192];
     snprintf(line, sizeof line, "ddr52 on: %llu KB/s (SDR %llu KB/s), attempt %u%s",
-             bytes * 1000000 / (ddrNs ? ddrNs : 1) / 1024, bytes * 1000000 / (sdrNs ? sdrNs : 1) / 1024,
+             bytes * 1000000000ull / (ddrNs ? ddrNs : 1) / 1024,
+             bytes * 1000000000ull / (sdrNs ? sdrNs : 1) / 1024,
              attempt + 1, wrote ? ", write verified" : "");
     appendBootRecord(kRecordDdr, line);
 }
@@ -618,7 +620,8 @@ void NativeSdhci::measureReadSpeed()
     pioNs = nowNs() - start;
     char line[192];
     snprintf(line, sizeof line, "read 16 MiB: adma2 %llu KB/s, pio %llu KB/s (bus %u-bit %u Hz)",
-             kBytes * 1000000 / (dmaNs ? dmaNs : 1) / 1024, kBytes * 1000000 / (pioNs ? pioNs : 1) / 1024,
+             kBytes * 1000000000ull / (dmaNs ? dmaNs : 1) / 1024,
+             kBytes * 1000000000ull / (pioNs ? pioNs : 1) / 1024,
              card.info().busWidth, card.info().clockHz);
     IOLog("NativeSdhci: %s\n", line);
     appendBootRecord(kRecordDma, line);

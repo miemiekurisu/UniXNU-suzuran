@@ -492,10 +492,28 @@ bool scmIoWrite(uint32_t address, uint32_t value)
 
 bool gA57Fast = false;
 
+int gA57Force = -1;   // @@cpu's override of the nativea57 boot argument
+
+Window gTsens;              // the readout thread's TSENS window, shared with @@cpu
+bool gTsensReady = false;
+
+// hottest A57 in tenths of a degree for @@cpu; kNoReading until the readout thread has the block
+int a57TempDeciC()
+{
+    if (!gTsensReady) return kNoReading;
+    int hottest = kNoReading;
+    for (int c = 4; c < 8; ++c) {
+        const int d = sensorDeciC(gTsens, kCpuSensor[c]);
+        if (d > hottest) hottest = d;
+    }
+    return hottest;
+}
+
 void raiseA57To960(int a57DeciC)
 {
     uint32_t wanted = 0;
     PE_parse_boot_argn("nativea57", &wanted, sizeof wanted);
+    if (gA57Force >= 0) wanted = uint32_t(gA57Force);
     if (wanted != 960) {
         IOLog("NativeCpuClock: a57 stays at 633.6 MHz (nativea57=960 raises it)\n");
         return;
@@ -515,6 +533,17 @@ void raiseA57To960(int a57DeciC)
         return;
     }
     const uint32_t before = mux.read(kMuxOffset);
+    // @@cpu a57 1 after @@cpu a57 0: PLL0 is still locked where this function left it, so only the mux moves
+    if (((before >> 1) & 3) == 1 && ((before >> 3) & 3) == 0 &&
+        (pll.read(kPllMode) & (kModeOutCtrl | kModeResetN)) == (kModeOutCtrl | kModeResetN) &&
+        pll.read(kPllL) == kA57FastL) {
+        mux.write(kMuxOffset, (before & ~(3u << 1)) | (2u << 1));
+        IODelay(10);
+        gA57Fast = true;
+        IOLog("NativeCpuClock: a57 pll0 still locked at L %u, mux 0x%08x -> 0x%08x (960 MHz)\n", kA57FastL, before,
+              mux.read(kMuxOffset));
+        return;
+    }
     if (((before >> 1) & 3) != 1 || ((before >> 3) & 3) != 0 || (pll.read(kPllMode) & (kModeOutCtrl | kModeResetN))) {
         IOLog("NativeCpuClock: a57 mux 0x%08x / pll0 mode 0x%08x not lf pll1 with pll0 idle, a57 unchanged\n", before,
               pll.read(kPllMode));
@@ -584,7 +613,9 @@ void a57Back(int a57DeciC)
     const uint32_t now = mux.read(kMuxOffset);
     mux.write(kMuxOffset, (now & ~(3u << 1)) | (1u << 1));
     gA57Fast = false;
-    IOLog("NativeCpuClock: a57 at %d C: back on pll1 (633.6 MHz), mux 0x%08x -> 0x%08x\n", a57DeciC / 10, now,
+    char at[16] = "manual";
+    if (a57DeciC >= 0) snprintf(at, sizeof at, "%d C", a57DeciC / 10);
+    IOLog("NativeCpuClock: a57 at %s: back on pll1 (633.6 MHz), mux 0x%08x -> 0x%08x\n", at, now,
           mux.read(kMuxOffset));
 }
 
@@ -728,6 +759,8 @@ void readoutThread(void *, wait_result_t)
     IOSleep(2500);   // console log flush before the first access, in case it hangs the bus
     IOLog("NativeCpuClock: tsens ctrl 0x%08x\n", tsens.read(0));
     readTsensCalibration(qfprom);
+    gTsens = tsens;   // the thread never returns, so the mapping stays; @@cpu reads through this copy
+    gTsensReady = true;
     raiseA57To960(logTemperatures(tsens, "start"));
     for (unsigned half = 0;; ++half) {
         // every 30 s in the log; every 5 s checked while the A57s run fast
@@ -747,6 +780,39 @@ void readoutThread(void *, wait_result_t)
     }
 }
 
+}
+
+// @@cpu: the clocks, the rails and all eight sensors; @@cpu a57 0/1 moves the A57 cluster at runtime
+// (the boot argument nativea57=960 does the same once, 60 s after start).
+extern "C" void native_cpu_report(void)
+{
+    char line[464];
+    if (describeClocks(line, sizeof line)) IOLog("NativeCpuClock: @@cpu %s\n", line);
+    else IOLog("NativeCpuClock: @@cpu clock windows did not map\n");
+    uint8_t s8 = 0, s11 = 0, mx = 0;
+    if (readFts(kS8, s8) && readFts(kS11Rail, s11) && readFts(kS2, mx)) {
+        IOLog("NativeCpuClock: @@cpu rails S8 %u mV (a53), S11 %u mV (a57), S2 %u mV (mx), a57 %s\n", railMV(s8),
+              railMV(s11), railMV(mx), gA57Fast ? "960 MHz" : "633.6 MHz");
+    } else {
+        IOLog("NativeCpuClock: @@cpu rails unreadable (SPMI), a57 %s\n", gA57Fast ? "960 MHz" : "633.6 MHz");
+    }
+    int deci[8];
+    for (int c = 0; c < 8; ++c) deci[c] = gTsensReady ? sensorDeciC(gTsens, kCpuSensor[c]) : kNoReading;
+    auto whole = [](int d) { return d == kNoReading ? -999 : d / 10; };
+    IOLog("NativeCpuClock: @@cpu temp a53 %d %d %d %d, a57 %d %d %d %d C\n", whole(deci[0]), whole(deci[1]),
+          whole(deci[2]), whole(deci[3]), whole(deci[4]), whole(deci[5]), whole(deci[6]), whole(deci[7]));
+}
+
+extern "C" int native_cpu_a57(int on)
+{
+    if (on) {
+        gA57Force = 960;
+        raiseA57To960(a57TempDeciC());
+        return gA57Fast ? 1 : 0;
+    }
+    gA57Force = 0;
+    if (gA57Fast) a57Back(-1);
+    return 0;
 }
 
 class NativeCpuClock final : public IOService {

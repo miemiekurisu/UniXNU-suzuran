@@ -44,6 +44,8 @@ extern "C" void native_display_dump_pipe(void) __attribute__((weak));
 extern "C" void native_battery_charger_dump(void) __attribute__((weak));
 extern "C" int native_battery_set_input_limit(uint32_t mA) __attribute__((weak));
 extern "C" int native_battery_set_fast_charge(uint32_t mA) __attribute__((weak));
+extern "C" void native_cpu_report(void) __attribute__((weak));
+extern "C" int native_cpu_a57(int on) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -593,7 +595,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -692,6 +694,23 @@ void NativeUsbDevice::handleCommand(char *line)
             } else {
                 reply("@@ chg input %u -> %d mA\r\n", ma, native_battery_set_input_limit(ma));
             }
+        }
+    } else if (strcmp(command, "cpu") == 0) {
+        char *a = nextToken(&cursor);
+        if (a == nullptr) {
+            if (native_cpu_report != nullptr) native_cpu_report();
+            else reply("@@ cpu: NativeCpuClock is not loaded\r\n");
+        } else if (strcmp(a, "a57") == 0) {
+            uint32_t on = 0;
+            if (!parseHex(nextToken(&cursor), &on)) {
+                reply("@@ cpu a57: usage: @@cpu a57 <0 633.6 MHz | 1 960 MHz>\r\n");
+            } else if (native_cpu_a57 == nullptr) {
+                reply("@@ cpu: NativeCpuClock is not loaded\r\n");
+            } else {
+                reply("@@ cpu a57 %u -> %d\r\n", on, native_cpu_a57(int(on)));
+            }
+        } else {
+            reply("@@ cpu: usage: @@cpu [a57 <0|1>]\r\n");
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;
