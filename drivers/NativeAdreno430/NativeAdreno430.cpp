@@ -74,7 +74,7 @@ constexpr uint32_t RBBM_HW_VERSION = 0x0000, RBBM_SW_RESET_CMD = 0x0022, RBBM_CL
     RBBM_POWER_STATUS = 0x01b0, RBBM_WAIT_IDLE_CLOCKS_CTL2 = 0x01b8, CP_RB_BASE = 0x0200, CP_RB_CNTL = 0x0201,
     CP_RB_RPTR = 0x0204, CP_RB_WPTR = 0x0205, CP_PFP_UCODE_ADDR = 0x0223, CP_PFP_UCODE_DATA = 0x0224,
     CP_ME_RAM_WADDR = 0x0225, CP_ME_RAM_DATA = 0x0227, CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
-    CP_PROTECT_CTRL = 0x0250, CP_PROTECT_REG_0 = 0x0240, CP_PROTECT_REG_10 = 0x0251, CP_ME_STATUS = 0x04d1,
+    CP_PROTECT_CTRL = 0x0250, CP_PROTECT_REG_0 = 0x0240, CP_PROTECT_REG_10 = 0x0251, CP_ME_STATUS = 0x04d1, CP_HW_FAULT = 0x04d8,
     CP_PROTECT_STATUS = 0x04da, RB_GMEM_BASE_ADDR = 0x0cc0, RBBM_SP_REGFILE_SLEEP_CNTL_0 = 0x0099,
     RBBM_SP_REGFILE_SLEEP_CNTL_1 = 0x009a,
     CP_PERFCTR_CP_SEL_0 = 0x0500, CP_SCRATCH_REG2 = 0x057a, UCHE_TRAP_BASE_LO = 0x0e83, UCHE_TRAP_BASE_HI = 0x0e84,
@@ -153,6 +153,11 @@ uint64_t gTotalBytes;
 uint64_t gSubmits;
 // wait statistics (all clients; logged when a client closes)
 uint64_t gWaits, gWaitNs, gWaitMaxNs;
+
+// For @@gpu: where the bring-up stopped and when -- a string literal and a timestamp, so that command never
+// touches a register (it is asked for exactly when the bus may be wedged).
+const char *gStageText = "not started";
+uint64_t gStageNs;
 
 // --- the buffer pool ---
 // The GPU's addresses are physical, so every buffer is contiguous. Late in a boot the kernel rarely has 4 MB of it
@@ -364,7 +369,9 @@ void kick()
 void checkpoint(const char *what)
 {
     IOLog("NativeAdreno430: %s\n", what);
-    IOSleep(2500);   // the console log reaches the eMMC once a second; a bus hang would otherwise hide this line
+    gStageText = what;
+    gStageNs = nowNs();
+    IOSleep(1000);   // the console log reaches the eMMC once a second; a bus hang would otherwise hide this line
 }
 
 bool poweredByLoader()
@@ -420,24 +427,30 @@ void protectInit()
 // the RMW, not the CPU's wptr, moves the CP onto the interrupt packet.  a430 asks for pfp_bstrp_size 0x28
 // with PFP version >= 0x4ff083 (adreno-gpulist.h); a420_pfp.fw here is 0x4ff087 and the PM4 stub is 0x06
 // in both entries.
-bool loadMicrocode(uint32_t haltValue)
+bool loadMicrocode(uint32_t haltValue, bool haltFirst, bool stubs, uint32_t waitMs)
 {
     constexpr uint32_t kPfpLoopWord = 0x400, kPfpLoopMvc = 0x6f0009, kPm4Stub = 0x06, kPfpStub = 0x28;
     const uint32_t pm4Words = sizeof kA420Pm4 / 4, pfpWords = sizeof kA420Pfp / 4;
     const uint32_t pm4Payload = pm4Words - 1, pfpPayload = pfpWords - 1;
     const uint32_t payload = pm4Payload + pfpPayload + 4;   // two size/address pairs and both images
     // 0xd0000000 is what the bootloader leaves in CP_ME_CNTL and therefore the halt the core comes out of a
-    // reset with; nativegpu_halt=1 writes 1 instead, the value the OnePlus 2 port halts with.
-    gw(CP_ME_CNTL, haltValue);
+    // reset with; nativegpu_halt=1 writes 1 instead, the value the OnePlus 2 port halts with, and
+    // nativegpu_halt=2 leaves the register alone, the way kgsl's _ringbuffer_bootstrap_ucode() does.
+    if (haltFirst) gw(CP_ME_CNTL, haltValue);
+    else IOLog("NativeAdreno430: CP_ME_CNTL left as the reset left it (nativegpu_halt=2)\n");
     checkpoint("loading the PM4 and PFP bootstrap stubs");
     // adreno_ringbuffer_cold_start(): with the ME held halted, the first pm4_bstrp_size and pfp_bstrp_size
     // dwords of each image (the dispatcher and the booter) go into the instruction RAMs through the CPU
     // windows.  Only then does the ME understand CP_BOOTSTRAP_UCODE; the packet below rewrites both RAMs
     // from index 1 with the full images anyway.
-    gw(CP_ME_RAM_WADDR, 0);
-    for (uint32_t i = 1; i <= kPm4Stub; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
-    gw(CP_PFP_UCODE_ADDR, 0);
-    for (uint32_t i = 1; i <= kPfpStub; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
+    if (stubs) {
+        gw(CP_ME_RAM_WADDR, 0);
+        for (uint32_t i = 1; i <= kPm4Stub; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
+        gw(CP_PFP_UCODE_ADDR, 0);
+        for (uint32_t i = 1; i <= kPfpStub; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
+    } else {
+        IOLog("NativeAdreno430: bootstrap stubs skipped (nativegpu_stub=0)\n");
+    }
     checkpoint("parking the PFP and starting the ME's booter");
     gw(CP_PFP_UCODE_ADDR, kPfpLoopWord);
     gw(CP_PFP_UCODE_DATA, kPfpLoopMvc);
@@ -465,23 +478,52 @@ bool loadMicrocode(uint32_t haltValue)
     // "bootstrap: ring ..." was the last line, so each step gets a line of its own: the one before a
     // silent gap names the register that did not answer.
     IOLog("NativeAdreno430: bootstrap submitted (wptr 0x%x), polling\n", (end + kRingDwords - 2) % kRingDwords);
-    const bool idle = waitIdle(3000, "microcode bootstrap");
+    const bool idle = waitIdle(waitMs, "microcode bootstrap");
     IOLog("NativeAdreno430: bootstrap poll returned %d\n", idle ? 1 : 0);
     gw(CP_DEBUG, 1u << 25);   // chicken bit off once the bootstrap idled, as adreno_ringbuffer.c does
-    IOLog("NativeAdreno430: chicken bit cleared, reading rptr\n");
     const uint32_t rptr = gr(CP_RB_RPTR);
-    IOLog("NativeAdreno430: rptr 0x%x, reading wptr\n", rptr);
     const uint32_t wptrNow = gr(CP_RB_WPTR);
-    IOLog("NativeAdreno430: wptr 0x%x, reading me status\n", wptrNow);
     const uint32_t meStatus = gr(CP_ME_STATUS);
-    IOLog("NativeAdreno430: me status 0x%08x, reading ahb error\n", meStatus);
     const uint32_t ahbError = gr(RBBM_AHB_ERROR_STATUS);
-    const bool ok = idle && rptr == end;
-    IOLog("NativeAdreno430: bootstrap %s: rptr 0x%x wptr 0x%x end 0x%x, me status 0x%08x ahb error 0x%08x\n",
-          ok ? "done" : "did not complete", rptr, wptrNow, end, meStatus, ahbError);
-    return ok;
+    const uint32_t intStatus = gr(RBBM_INT_0_STATUS);
+    const uint32_t hwFault = gr(CP_HW_FAULT);
+    const uint32_t protectStatus = gr(CP_PROTECT_STATUS);
+    // _ringbuffer_bootstrap_ucode()'s verdict is adreno_spin_idle() and nothing else. rptr/wptr cannot make one
+    // here: the RPTR shadow is off (CP_RB_CNTL bit 27) and the submit deliberately stops two dwords short, so
+    // rptr == end is not a state kgsl ever checks. me status, the interrupt latch, the protect status and
+    // CP_HW_FAULT are recorded for this one line and do not veto either: the CP_MEM_WRITE self-test after
+    // ME_INIT is the proof that the ME executes commands. (v85 halted the CP over idle && rptr == end and
+    // never sent ME_INIT at all.)
+    IOLog("NativeAdreno430: bootstrap: idle %d rptr 0x%x wptr 0x%x end 0x%x int 0x%08x hw fault 0x%08x "
+          "protect 0x%08x me status 0x%08x ahb error 0x%08x\n",
+          idle ? 1 : 0, rptr, wptrNow, end, intStatus, hwFault, protectStatus, meStatus, ahbError);
+    return idle;
 }
-void hwInit()
+
+// nativegpu_path=1: the sequence adreno::initializeQueue() uses in the A418 port of this same tree, the only
+// a4xx bring-up here proven to execute PM4 on real hardware. ME held halted while both images go in through the
+// CPU windows, ring registers set afterwards, ME_HALT cleared last, and no bootstrap packet at all.
+bool loadWindow(uint32_t haltValue, bool haltFirst)
+{
+    const uint32_t pm4Words = sizeof kA420Pm4 / 4, pfpWords = sizeof kA420Pfp / 4;
+    if (haltFirst) gw(CP_ME_CNTL, haltValue);
+    else IOLog("NativeAdreno430: CP_ME_CNTL left as the reset left it (nativegpu_halt=2)\n");
+    checkpoint("loading the PM4 and PFP microcode through the AHB window (nativegpu_path=1)");
+    gw(CP_ME_RAM_WADDR, 0);
+    for (uint32_t i = 1; i < pm4Words; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
+    gw(CP_PFP_UCODE_ADDR, 0);
+    for (uint32_t i = 1; i < pfpWords; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
+    gw(CP_RB_CNTL, kRbCntl);
+    gw(CP_RB_BASE, gRingPhys);
+    gw(CP_RB_WPTR, gWptr);
+    gw(CP_ME_CNTL, 0);
+    IODelay(100);
+    IOLog("NativeAdreno430: window load: pm4 %u pfp %u dwords in, me cntl 0x%08x status 0x%08x ahb error 0x%08x\n",
+          pm4Words - 1, pfpWords - 1, gr(CP_ME_CNTL), gr(RBBM_STATUS), gr(RBBM_AHB_ERROR_STATUS));
+    return true;
+}
+
+void hwInit(bool chicken)
 {
     gw(VBIF_GATE_OFF_WRREQ_EN, 0x00000001);
     gw(VBIF_IN_RD_LIM_CONF0, 0x18181818);
@@ -505,7 +547,7 @@ void hwInit()
     // a4xx_start() sets the A430 bootstrap chicken bit (1 << 14) before any microcode is loaded and
     // _ringbuffer_load_fw() clears it again once the bootstrap has idled; the bit keeps the ME from racing
     // its own loader.
-    gw(CP_DEBUG, (1u << 25) | (1u << 14));
+    gw(CP_DEBUG, chicken ? ((1u << 25) | (1u << 14)) : (1u << 25));
     // A430 only, as a4xx_start(): SP regfile sleep. The GMEM base is in 16 KiB units; rendering still has to
     // stay in system memory because nothing powers OCMEM yet.
     gw(RBBM_SP_REGFILE_SLEEP_CNTL_0, 0x00000441);
@@ -521,16 +563,29 @@ bool bringUp()
     // Every behaviour a mismatch could be hiding behind is a boot-arg, so an A/B is a repack (30 s) and not a
     // rebuild: nativegpu_reset=0 skips the soft reset (boot 78's precondition), nativegpu_halt=1 halts the ME
     // with 1 instead of 0xd0000000, nativegpu_probe=0 skips the tail RBBM_POWER_CNTL_IP probe.
-    uint32_t doReset = 1, haltValue = 0, doProbe = 1, ldo = 1;
+    // nativegpu_halt: 0/absent halts with what the bootloader leaves (0xd0000000), 1 halts with 1, 2 leaves
+    // CP_ME_CNTL alone (kgsl's bootstrap never writes it), 3 halts with 1 << 28, the value the A418 port in this
+    // tree uses. nativegpu_chicken=0 keeps the A430 bootstrap chicken bit clear, nativegpu_stub=0 skips the
+    // PM4/PFP stubs, nativegpu_protect=0 programs the CP protect ranges after the self-test instead of before,
+    // nativegpu_protmode=0 sends ME_INIT word 14 as zero instead of 0x20000000 (protected mode), nativegpu_path=1
+    // replays the A418 order -- both images through the CPU windows, ring setup afterwards, ME cleared last --
+    // and nativegpu_bwait is the bootstrap's idle wait in ms.
+    uint32_t doReset = 1, haltMode = 0, doProbe = 1, ldo = 1, chicken = 1, stubs = 1, protect = 1;
+    uint32_t path = 0, protMode = 1, waitMs = 3000;
     PE_parse_boot_argn("nativegpu_reset", &doReset, sizeof doReset);
     // nativegpu_ldo=0 never touches RBBM_POWER_CNTL_IP, =1 takes SP/TP out of collapse right after the soft
     // reset exactly where adreno.c:_soft_reset() does it, =2 leaves boot 79's tail probe as it was.
     PE_parse_boot_argn("nativegpu_ldo", &ldo, sizeof ldo);
-    if (!PE_parse_boot_argn("nativegpu_halt", &haltValue, sizeof haltValue) || haltValue == 0)
-        haltValue = 0xd0000000;
-    else if (haltValue == 1)
-        haltValue = 1;
+    PE_parse_boot_argn("nativegpu_halt", &haltMode, sizeof haltMode);
     PE_parse_boot_argn("nativegpu_probe", &doProbe, sizeof doProbe);
+    PE_parse_boot_argn("nativegpu_chicken", &chicken, sizeof chicken);
+    PE_parse_boot_argn("nativegpu_stub", &stubs, sizeof stubs);
+    PE_parse_boot_argn("nativegpu_protect", &protect, sizeof protect);
+    PE_parse_boot_argn("nativegpu_path", &path, sizeof path);
+    PE_parse_boot_argn("nativegpu_protmode", &protMode, sizeof protMode);
+    PE_parse_boot_argn("nativegpu_bwait", &waitMs, sizeof waitMs);
+    if (waitMs == 0) waitMs = 3000;
+    const uint32_t haltValue = haltMode == 1 ? 1u : (haltMode == 3 ? 0x10000000u : (path ? 0x10000000u : 0xd0000000u));
     if (!mmss.open(kMmssPhys, kMmssSize)) {
         IOLog("NativeAdreno430: mmss window did not map\n");
         return false;
@@ -603,22 +658,30 @@ bool bringUp()
     gStorePhys = gRingPhys + kRingBytes;
     for (uint32_t i = 0; i < kRingDwords + 1024; ++i) gRing[i] = 0;
 
-    hwInit();
-    gw(CP_RB_CNTL, kRbCntl);
-    gw(CP_RB_BASE, gRingPhys);
-    protectInit();
-    if (!loadMicrocode(haltValue)) {
-        IOLog("NativeAdreno430: the microcode was not loaded; nothing is queued\n");
-        gw(CP_ME_CNTL, 0xd0000000);
-        gw(RBBM_POWER_CNTL_IP, 0);
-        return false;
+    hwInit(chicken != 0);
+    if (protect) protectInit();
+    bool loaded;
+    if (path) {
+        loaded = loadWindow(haltValue, haltMode != 2);
+    } else {
+        gw(CP_RB_CNTL, kRbCntl);
+        gw(CP_RB_BASE, gRingPhys);
+        loaded = loadMicrocode(haltValue, haltMode != 2, stubs != 0, waitMs);
+    }
+    // v85 stopped here whenever the bootstrap did not report idle, re-halted the ME and never sent ME_INIT, so a
+    // wrong verdict looked like a dead GPU. The self-test below is the real proof: let it decide.
+    if (!loaded) IOLog("NativeAdreno430: the load did not report idle; sending ME_INIT anyway, the self-test decides\n");
+    if (!protect) {
+        checkpoint("programming the CP protect ranges after the load (nativegpu_protect=0)");
+        protectInit();
     }
 
     // a3xx_rb_init() is the ME init for a4xx too (adreno_a4xx.c: .rb_init = a3xx_rb_init). Word 14 carries
     // 0x20000000, "enable protected mode registers for A3XX/A4XX". The ring continues where the bootstrap
     // stopped, exactly as kgsl's cold start does.
-    static const uint32_t meInit[17] = {0x000003f7, 0, 0, 0, 0x00000080, 0x00000100, 0x00000180, 0x00006600, 0x00000150,
-                                        0x0000014e, 0x00000154, 0x00000001, 0, 0, 0x20000000, 0, 0};
+    uint32_t meInit[17] = {0x000003f7, 0, 0, 0, 0x00000080, 0x00000100, 0x00000180, 0x00006600, 0x00000150,
+                           0x0000014e, 0x00000154, 0x00000001, 0, 0, 0x20000000, 0, 0};
+    if (!protMode) meInit[14] = 0;
     emit(pkt3(CP_ME_INIT, 17));
     for (uint32_t value : meInit) emit(value);
     flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
@@ -687,6 +750,19 @@ bool bringUp()
 }
 
 } // namespace
+
+// @@gpu: what the bring-up recorded, as text. No register is read here on purpose: this is asked for exactly
+// when the AHB bus may be wedged, so it touches nothing but our own memory.
+extern "C" const char *
+native_adreno_status(void)
+{
+    static char text[384];
+    snprintf(text, sizeof text,
+        "adreno430: stage \"%s\" %llu ms ago, ready %d hung %d submits %llu, ring 0x%08x wptr 0x%x submitted 0x%x\n",
+        gStageText, gStageNs ? (nowNs() - gStageNs) / 1000000ull : 0ull, gReady ? 1 : 0, gHung ? 1 : 0,
+        gSubmits, gRingPhys, gWptr, gSubmitted);
+    return text;
+}
 
 // ============================================================================================================
 // The service

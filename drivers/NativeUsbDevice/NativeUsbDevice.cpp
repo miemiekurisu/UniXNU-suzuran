@@ -42,6 +42,7 @@ extern "C" int native_display_set_scale(int32_t mode) __attribute__((weak));
 extern "C" int native_display_set_zero(int32_t mode) __attribute__((weak));
 extern "C" void native_display_dump_pipe(void) __attribute__((weak));
 extern "C" int native_display_mdp_clock(int32_t cfg) __attribute__((weak));
+extern "C" const char *native_adreno_status(void) __attribute__((weak));
 // NativeBattery owns the SMB2 charger through the SPMI channel; absent when it did not load.
 extern "C" void native_battery_charger_dump(void) __attribute__((weak));
 extern "C" int native_battery_set_input_limit(uint32_t mA) __attribute__((weak));
@@ -150,7 +151,8 @@ constexpr CommandWindow kCommandWindows[] = {
     { 0xf9900000ull, 0x00100000 },   // BLSP2 (the ClearPad sits at 0xf9928000)
     { 0xfc400000ull, 0x00100000 },   // GCC
     { 0xfd500000ull, 0x00004000 },   // TLMM
-    { 0xfd8c0000ull, 0x00010000 },   // MMSS clock controller
+    // 0xfd8c0000 (MMSS clock controller) is not here on purpose: reading CFG_RCGR at +0x2044 never
+    // returns on this board and takes the console down with it, so the clock code writes without reading.
     { 0xfd900000ull, 0x00080000 },   // MDSS, including PP0 at +0x71000
     { 0xfdb00000ull, 0x00040000 },   // KGSL
 };
@@ -790,7 +792,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | zero <0|1> | mdw <off> <val> | mdpset <0|1> | clk [<cfg>] | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | zero <0|1> | mdw <off> <val> | mdpset <0|1> | gpu | log <cursor> | clk [<cfg>] | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | ldo [<base>...] | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -877,18 +879,52 @@ void NativeUsbDevice::handleCommand(char *line)
         } else {
             reply("@@ mdpset %u -> %d\r\n", aosp, native_display_mdp_settings(aosp));
         }
+    } else if (strcmp(command, "gpu") == 0) {
+        if (native_adreno_status != nullptr) reply("@@ %s", native_adreno_status());
+        else reply("@@ gpu: NativeAdreno430 is not loaded\r\n");
+    } else if (strcmp(command, "log") == 0) {
+        // @@log <absolute byte cursor> [<bytes>]: the console ring as it was before this link attached.
+        // pumpConsole() forwards the live tail; this replays what the tunnel was never up for, one window
+        // per command, so the host can pull a boot's whole log over a link that came up late.
+        char *a = nextToken(&cursor), *b = nextToken(&cursor);
+        uint32_t from = 0, want = 768;
+        if (a == nullptr || !parseHex(a, &from)) {
+            reply("@@ log: usage: @@log <cursor, hex> [<bytes>]\r\n");
+        } else if (native_console_ring_bytes == 0) {
+            reply("@@ log: no console ring\r\n");
+        } else {
+            if (b != nullptr) { uint32_t n = 0; if (parseHex(b, &n) && n >= 64 && n <= 768) want = n; }
+            const uint64_t ringBytes = native_console_ring_bytes;
+            const uint64_t head = __atomic_load_n(&native_console_ring_head, __ATOMIC_ACQUIRE);
+            const uint64_t oldest = head > ringBytes ? head - ringBytes : 0;
+            uint64_t at = from;
+            if (at < oldest) at = oldest;
+            const uint64_t began = at;
+            static char chunk[800];
+            uint32_t count = 0;
+            while (at < head && count + 2 < sizeof chunk && count < want) {
+                char c = native_console_ring[at++ & (ringBytes - 1)];
+                if (c == '\r') continue;
+                if (c == '\n') chunk[count++] = '\r';
+                chunk[count++] = c;
+            }
+            chunk[count] = 0;
+            reply("@@ log %llu..%llu of %llu\r\n", (unsigned long long)began, (unsigned long long)at,
+                  (unsigned long long)head);
+            if (count != 0) tunnelDirect(&queue_, chunk);
+        }
     } else if (strcmp(command, "clk") == 0) {
         char *clkArg = nextToken(&cursor);
         uint32_t clkCfg = 0;
         if (clkArg == nullptr) {
             if (native_display_mdp_clock == nullptr) reply("@@ clk: NativeDisplay is not loaded\r\n");
-            else reply("@@ clk: MDP_CMD_RCGR cfg 0x%x\r\n", native_display_mdp_clock(-1));
+            else reply("@@ clk: cfg 0x%x (cached; MMSS is write-only on this board)\r\n", native_display_mdp_clock(-1));
         } else if (!parseHex(clkArg, &clkCfg)) {
             reply("@@ clk: usage: @@clk [<raw cfg: 0x50d GPLL0/7, 0x506 GPLL0/3.5>]\r\n");
         } else if (native_display_mdp_clock == nullptr) {
             reply("@@ clk: NativeDisplay is not loaded\r\n");
         } else {
-            reply("@@ clk 0x%x -> 0x%x\r\n", clkCfg, native_display_mdp_clock((int32_t)clkCfg));
+            reply("@@ clk 0x%x -> 0x%x written\r\n", clkCfg, native_display_mdp_clock((int32_t)clkCfg));
         }
     } else if (strcmp(command, "chg") == 0) {
         char *a = nextToken(&cursor);

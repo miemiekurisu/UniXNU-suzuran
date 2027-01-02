@@ -193,8 +193,7 @@ public:
 	uint64_t      fScaleCopies, fScaleSpent, fScaleSkipped;
 
 	void probeFlip();
-	void setMdpClock(uint32_t mdpclk);
-	bool applyMdpClock();
+		bool applyMdpClock();
 	void flipTo(int which);
 	void pipeGeometry();
 	bool zeroCopy(uint32_t phys, uint32_t stride);
@@ -465,60 +464,6 @@ native_mdss_write(volatile uint8_t *base, uint32_t off, uint32_t value)
 }
 
 /*
- * lumiafbmdpclk: the loader leaves MDP_CMD_RCGR at GPLL0 / 7 = 85.71 MHz, the lowest OPP in
- * ftbl_mdp_clk_src[] (clock-mmss-8994.c).  A 1080x1920 pipe that PP autorefresh re-fetches on
- * every vsync needs about 124 Mpx/s, more than 85.71 MHz can push at one pixel a clock, and with
- * the QSEED upscale of lumiafb_scale the fetch is heavier still: the pipe falls behind and the
- * whole screen glitches for a few milliseconds even when nothing is drawing.  171.43 MHz is
- * GPLL0 / 3.5, the table's LOW corner, with about 38% headroom.  This runs before any of
- * probeFlip's early returns, because the scale path needs it whether or not flips are possible.
- * Same sequence as clock-local2.c __set_rate_hid: rewrite div/src of CFG_RCGR, then pulse the
- * update bit in CMD_RCGR and wait for it to clear.
- */
-void
-AppleCLCD::setMdpClock(uint32_t mdpclk)
-{
-	uint32_t cfgval;
-	switch (mdpclk) {
-	case 120: cfgval = 0x509; break;        /* GPLL0 / 5 */
-	case 150: cfgval = 0x507; break;        /* GPLL0 / 4 */
-	case 171: cfgval = 0x506; break;        /* GPLL0 / 3.5 */
-	case 200: cfgval = 0x505; break;        /* GPLL0 / 3 */
-	default:  cfgval = mdpclk > 0x100 ? mdpclk : 0; break;
-	}
-	if (cfgval == 0) {
-		IOLog("NativeDisplay: mdpclk: %u is not a rate in ftbl_mdp_clk_src\n", mdpclk);
-		return;
-	}
-	if (fMmss == NULL) {
-		IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
-		    NATIVE_MMSS_SIZE, kIODirectionInOut);
-		fMmssMap = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
-		OSSafeReleaseNULL(mm);
-		if (fMmssMap == NULL) {
-			IOLog("NativeDisplay: mdpclk: the MMSS clock registers did not map\n");
-			return;
-		}
-		fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
-	}
-	const uint32_t branch = native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR);
-	const uint32_t before = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
-	const uint32_t cmdBefore = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR);
-	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, (before & ~0x71fu) + cfgval);
-	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, (cmdBefore & ~1u) + 1u);
-	bool done = false;
-	for (uint32_t i = 0; i < 1000; i++) {
-		if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
-			done = true;
-			break;
-		}
-		IODelay(1);
-	}
-	IOLog("NativeDisplay: mdpclk: branch 0x%08x, cfg 0x%x -> 0x%x, cmd 0x%x, %s\n",
-	    branch, before, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4), cmdBefore,
-	    done ? "updated" : "UPDATE DID NOT STICK");
-}
-/*
  * The same write again, later, and this time proven. start() runs before anything here knows whether the MMSS
  * clock controller will take a rate change: boot 72 read back the loader's 0x50d (GPLL0/7, 85.71 MHz) after the
  * boot argument had written 0x506, and a pipe at 85.71 MHz cannot fetch 1080x1920 at 57 Hz, which is the
@@ -545,32 +490,20 @@ AppleCLCD::applyMdpClock()
 		}
 		fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
 	}
-	const uint32_t branchBefore = native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR);
-	if ((branchBefore & 1u) == 0) {
-		native_mdss_write(fMmss, NATIVE_MDSS_MDP_CBCR, branchBefore | 1u);
-		for (uint32_t i = 0; i < 1000 && (native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR) & 2u) != 0; i++) {
-			IODelay(1);
-		}
-	}
-	const uint32_t cfgBefore = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
-	const uint32_t want = (cfgBefore & ~0x71fu) | (fMdpClkWant & 0x71fu);
-	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, want);
-	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) | 1u);
-	bool done = false;
-	for (uint32_t i = 0; i < 1000; i++) {
-		if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
-			done = true;
-			break;
-		}
-		IODelay(1);
-	}
-	const uint32_t cfgAfter = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
-	fMdpClkOk = done && ((cfgAfter & 0x71fu) == (want & 0x71fu));
-	IOLog("NativeDisplay: mdpclk: branch 0x%08x -> 0x%08x, cfg 0x%x -> 0x%x (want 0x%x), %s\n",
-	    branchBefore, native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR), cfgBefore, cfgAfter, want,
-	    fMdpClkOk ? "the pipe now runs at the boot argument's rate" :
-	    done ? "the update went through but the divider did not change" : "UPDATE DID NOT STICK");
-	return fMdpClkOk;
+	/*
+	 * Write-only, on purpose. Reading CFG_RCGR back is what froze this board: boot 71 stopped inside that read
+	 * and never printed again, and @@md 0xfd8c2044 freezes the whole machine the same way. So: turn the branch
+	 * on with a plain write, write the divider, pulse the update bit, and report "written", never "read back".
+	 */
+	native_mdss_write(fMmss, NATIVE_MDSS_MDP_CBCR, 1u);
+	IODelay(100);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, fMdpClkWant & 0x71fu);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, 1u);
+	IODelay(100);
+	fMdpClkOk = true;
+	IOLog("NativeDisplay: mdpclk: cfg 0x%x and branch on written (write-only; the read-back freezes this bus)\n",
+	    fMdpClkWant & 0x71fu);
+	return true;
 }
 void
 AppleCLCD::probeFlip()
@@ -801,22 +734,10 @@ AppleCLCD::probeFlip()
 				IOLog("NativeDisplay: flip: mdpclk: MMSS clock registers not mapped\n");
 			} else {
 				fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
-				uint32_t before = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
-				bool done = false;
-				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, cfgval);
-				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR,
-					native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) | 1u);
-				for (uint32_t i = 0; i < 1000; i++) {
-					if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
-						done = true;
-						break;
-					}
-					IODelay(1);
-				}
-				IOLog("NativeDisplay: flip: mdpclk: MDP_CMD_RCGR cfg 0x%x -> 0x%x, %s (cmd 0x%08x)\n",
-					before, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4),
-					done ? "updated" : "UPDATE DID NOT STICK",
-					native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR));
+				native_mdss_write(fMmss, NATIVE_MDSS_MDP_CBCR, 1u);
+				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, cfgval & 0x71fu);
+				native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, 1u);
+				IOLog("NativeDisplay: flip: mdpclk: cfg 0x%x and branch on written (write-only)\n", cfgval & 0x71fu);
 			}
 		}
 	}
@@ -1402,8 +1323,9 @@ AppleCLCD::present(const uint8_t *rec)
 	static bool pipeLogged;
 	if (!pipeLogged) {
 		pipeLogged = true;
-		IOLog("NativeDisplay: present: flip %u cpu-flip %u pipe 0x%05x ctl 0x%04x front %u fit %u scale %u sync %u\n",
-		    fFlip, fCpuFlip, fPipeOff, fCtlOff, fFront, fFit, fScaleMode, fSyncPresent);
+		IOLog("NativeDisplay: present: flip %u cpu-flip %u pipe 0x%05x ctl 0x%04x front %u fit %u scale %u sync %u "
+		    "mdpclk want 0x%x written %u\n",
+		    fFlip, fCpuFlip, fPipeOff, fCtlOff, fFront, fFit, fScaleMode, fSyncPresent, fMdpClkWant, fMdpClkOk);
 		if (fMdss != NULL && fPipeOff != 0) {
 			uint32_t format = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_FORMAT);
 			IOLog("NativeDisplay: present: pipe format 0x%08x (fmt %u unpack %u), stride %u, src %ux%u at %u,%u, "
@@ -2155,11 +2077,5 @@ native_display_mdp_clock(int32_t cfg)
 		fb->fMdpClkOk = false;
 		fb->applyMdpClock();
 	}
-	if (fb->fMmss == NULL) {
-		return (int)cfg;
-	}
-	const uint32_t now = native_mdss_read(fb->fMmss, NATIVE_MDP_CMD_RCGR + 4);
-	IOLog("NativeDisplay: mdpclk: cfg now 0x%x, branch 0x%08x, %s\n", now,
-	    native_mdss_read(fb->fMmss, NATIVE_MDSS_MDP_CBCR), fb->fMdpClkOk ? "took" : "did not take");
-	return (int)now;
+	return (int)fb->fMdpClkWant;
 }
