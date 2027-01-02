@@ -33,9 +33,11 @@ Our loader never sends this request. `loader-v34-sumire.c` speaks to the RPM thr
 Whether that leaves DDR at a low RPM default depends on what LK/fastboot voted before the handoff
 and on the RPM's own default; the registers to read it are RPM-side, not AP-side. The measurement
 is `@@mem` (v61): it copies 8 MiB between two kernel buffers four times and reports MiB/s with the
-read and the write both counted. Reference points if the copy is memory-bound: 64-bit DDR at
-192 / 300 / 384 / 633 MHz moves 3.1 / 4.8 / 6.1 / 10.1 GB/s peak, so a streaming copy in the low
-thousands of MiB/s means a low BIMC rate, and tens of thousands means the clock is already high.
+read and the write both counted. The DT's own bus table (`msm8994-gpu.dtsi`, `gpubw`) runs from
+100 MHz to 1555 MHz and its top row is 11,863 (12.7 GB/s at GPU level 0), so LPDDR4-1555 is this
+SoC's ceiling; a streaming copy at the top step should be in the low tens of GiB/s, while low
+thousands of MiB/s means the BIMC clock is at a low step. (The 192/300/384/633 MHz figures in an
+earlier revision of this note were wrong.)
 
 If it is low, the loader change is one request after `mdss_up()` with the return code logged and
 ignored (a rejected request must not be able to abort the display bring-up):
@@ -84,6 +86,8 @@ details. Two facts worth repeating here:
 - A430 loads the a420 microcode: `drivers/gpu/msm/adreno-gpulist.h` names `a420_pm4.fw` /
   `a420_pfp.fw` for the A430 entries, which is exactly what `NativeAdreno430` embeds and what its
   PASS self-test executes. No firmware is missing.
+- The v2.1 DT, which this handset boots, overrides level 0 to 630 MHz and the chip id to
+  0x04030002; the initial level is still 2 = 300 MHz, exactly what the loader votes.
 - OCMEM only buys bandwidth and latency for the GPU (Linux votes 12.7 GB/s of DDR at the top level
   without it); it is not needed to execute commands. The blocker for OCMEM remains the multi-key
   RPM request (eight macro keys in one ACTIVE_SET message), which `rpm_send()` cannot express yet.
@@ -112,10 +116,14 @@ For when the UI is fast enough that the rest matters. All paths verified in the 
   Slimbus/AVTIMER, which is its own project.
 - camera: `drivers/media/platform/msm/camera_v2/` (ISP, CSID, CCI, JPEG, FD) plus the sensor
   drivers; the main sensor on this handset is the IMX300. Very large; not a near-term goal.
-- WiFi: `drivers/net/wireless/bcmdhd/` over SDIO (bcmsdh_sdmmc). The firmware blobs come from the
-  stock `/vendor/firmware`; neither the blobs nor a mac80211-style wrapper exist on the iOS side.
-- sensors: the tree carries several (`bma2x2` accelerometer, `akm09911` compass, `cm36283`
-  proximity/light); the kitakami dtsi names the exact set on this board.
+- WiFi: `drivers/net/wireless/bcmdhd/` over PCIe (BCM4356, `dhd_pcie.c`, `CONFIG_BCMDHD_PCIE=y`),
+  not SDIO. Firmware comes from the stock system partition
+  (`/system/etc/firmware/wlan/bcmdhd/`); neither the blobs nor the PCIe host driver
+  (`drivers/pci/host/pci-msm.c`) exist on the iOS side.
+- sensors: not AP I2C on this board. kitakami enables only `CONFIG_SENSORS_SSC`;
+  `drivers/sensors/sensors_ssc.c` talks to the ADSP sensor core (`qcom,msm-ssc-sensors`), and the
+  `bma2x2`/`akm09911`/`cm36283` drivers are only enabled in the generic msm defconfigs and not
+  wired on kitakami. The full inventory is `2027-01-02-sumire-aosp-hardware-inventory.md`.
 
 None of these block "iOS feels like an iPhone"; CPU clocks, DDR, the GL route and the display
 finish first.
