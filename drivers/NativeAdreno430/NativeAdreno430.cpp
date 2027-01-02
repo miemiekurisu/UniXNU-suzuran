@@ -62,17 +62,20 @@ constexpr uint32_t RBBM_HW_VERSION = 0x0000, RBBM_CLOCK_CTL = 0x0020, RBBM_SP_HY
     RBBM_GPU_BUSY_MASKED = 0x017a, RBBM_INT_0_STATUS = 0x017d, RBBM_AHB_ERROR_STATUS = 0x018f, RBBM_STATUS = 0x0191,
     RBBM_POWER_STATUS = 0x01b0, RBBM_WAIT_IDLE_CLOCKS_CTL2 = 0x01b8, CP_RB_BASE = 0x0200, CP_RB_CNTL = 0x0201,
     CP_RB_RPTR = 0x0204, CP_RB_WPTR = 0x0205, CP_PFP_UCODE_ADDR = 0x0223, CP_PFP_UCODE_DATA = 0x0224,
-    CP_ME_RAM_WADDR = 0x0225, CP_ME_RAM_DATA = 0x0227, CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
+    CP_ME_CNTL = 0x022d, CP_DEBUG = 0x022e,
+    CP_PROTECT_CTRL = 0x0250, CP_PROTECT_REG_0 = 0x0240, CP_PROTECT_REG_10 = 0x0251, CP_ME_STATUS = 0x04d1,
+    CP_PROTECT_STATUS = 0x04da, RB_GMEM_BASE_ADDR = 0x0cc0, RBBM_SP_REGFILE_SLEEP_CNTL_0 = 0x0099,
+    RBBM_SP_REGFILE_SLEEP_CNTL_1 = 0x009a,
     CP_PERFCTR_CP_SEL_0 = 0x0500, CP_SCRATCH_REG2 = 0x057a, UCHE_TRAP_BASE_LO = 0x0e83, UCHE_TRAP_BASE_HI = 0x0e84,
     UCHE_CACHE_WAYS_VFD = 0x0e8c, VBIF_GATE_OFF_WRREQ_EN = 0x302a, VBIF_IN_RD_LIM_CONF0 = 0x302c,
     VBIF_IN_RD_LIM_CONF1 = 0x302d, VBIF_IN_WR_LIM_CONF0 = 0x3030, VBIF_IN_WR_LIM_CONF1 = 0x3031,
     VBIF_ROUND_ROBIN_QOS_ARB = 0x3049;
 constexpr uint32_t kSpTpPwrOn = 1u << 20;
 constexpr uint32_t kRingBytes = 0x8000, kRingDwords = kRingBytes / 4;
-constexpr uint32_t kRbCntl = 0x0800020c;   // 32 KiB, 32-dword blocks, no RPTR shadow
+constexpr uint32_t kRbCntl = 0x0800000c;   // exactly a3xx_rb_init: ilog2(32 KiB >> 3) = 12, no RPTR shadow
 // pm4 opcodes and events (adreno_pm4.xml)
 constexpr uint32_t CP_WAIT_FOR_IDLE = 0x26, CP_MEM_WRITE = 0x3d, CP_INDIRECT_BUFFER_PFE = 0x3f, CP_EVENT_WRITE = 0x46,
-    CP_ME_INIT = 0x48;
+    CP_ME_INIT = 0x48, CP_REG_RMW = 0x21, CP_INTERRUPT = 0x40, CP_BOOTSTRAP_UCODE = 0x6f;
 constexpr uint32_t CACHE_FLUSH_TS = 4, HLSQ_FLUSH = 7;
 constexpr uint32_t pkt0(uint32_t reg, uint32_t count) { return ((count - 1) << 16) | (reg & 0x7fff); }
 constexpr uint32_t pkt3(uint32_t opcode, uint32_t count) { return 0xc0000000u | ((count - 1) << 16) | (opcode << 8); }
@@ -110,6 +113,21 @@ struct Window {
 Window mmss, gpu;
 uint32_t gr(uint32_t index) { return gpu.read(index << 2); }
 void gw(uint32_t index, uint32_t value) { gpu.write(index << 2, value); }
+
+// The GPU reads and writes RAM behind the CPU caches: push our writes out, drop stale lines before a read.
+// The ring is an ordinary cached kernel buffer (boot 21 PASSed with exactly this pairing). A write-combined
+// mapping plus these by-address operations is not a combination this kernel documents, and boot 75 -- the
+// only build that asked for kIOMapWriteCombineCache -- still had the CP read zeros out of the ring.
+void flushRange(void *start, size_t length)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = 4u << ((ctr >> 16) & 15);
+    uintptr_t address = reinterpret_cast<uintptr_t>(start) & ~(line - 1);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
+    for (; address < end; address += line) __asm__ volatile("dc civac, %0" :: "r"(address) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 
 // --- the one command ring, its memory and the fences (all under gLock) ---
 IOLock *gLock;
@@ -347,6 +365,77 @@ bool poweredByLoader()
     return (cx >> 31) && (gx >> 31) && !(core >> 31) && !(ahb >> 31) && (core & 1) && (ahb & 1);
 }
 
+// Polls RBBM_STATUS until the busy bits clear (adreno_spin_idle: ADRENO_RBBM_STATUS_BUSY_MASK = ~0x80000001).
+bool waitIdle(uint32_t ms, const char *why)
+{
+    for (uint32_t i = 0; i < ms * 100; ++i) {
+        if ((gr(RBBM_STATUS) & ~0x80000001u) == 0) return true;
+        IODelay(10);
+    }
+    IOLog("NativeAdreno430: still busy after %u ms (%s): status 0x%08x me status 0x%08x\n", ms, why, gr(RBBM_STATUS),
+          gr(CP_ME_STATUS));
+    return false;
+}
+
+// a4xx_protect_init(): the registers the CP itself may no longer write once ME_INIT turns protected mode on.
+// One entry per range: first dword register plus log2 of the register count, 0x60000000 marking it valid.
+void protectInit()
+{
+    static const struct { uint32_t reg, maskLen; } kRanges[] = {
+        {0x4, 2},    {0x8, 3},   {0x10, 4},   {0x20, 5},  {0x40, 6},   {0x80, 4}, {0x200, 7},
+        {0x580, 4},  {0xcc0, 0}, {0xe00, 0},  {0xe60, 1}, {0x2c00, 10}, {0x3300, 8}, {0x3400, 10},
+    };
+    gw(CP_PROTECT_CTRL, 0x00000007);
+    uint32_t index = 0;
+    for (const auto &range : kRanges) {
+        const uint32_t value = 0x60000000u | ((range.maskLen & 0x1f) << 24) | ((range.reg << 2) & 0xfffff);
+        if (index >= 0x10)
+            gw(CP_PROTECT_REG_10 + index - 0x10, value);
+        else
+            gw(CP_PROTECT_REG_0 + index, value);
+        ++index;
+    }
+}
+
+// a4xx cold start (adreno_ringbuffer.c: _ringbuffer_bootstrap_ucode). The PFP's instruction RAM cannot be
+// filled through CP_PFP_UCODE_DATA on a4xx - that is the a3xx path, and on this core those writes go
+// nowhere. The ME copies the PM4 and PFP images out of the ring itself under CP_BOOTSTRAP_UCODE while the
+// PFP spins on a one-instruction loop parked at 0x400. Boots 73-77 ran no microcode at all because of this.
+bool bootstrapUcode()
+{
+    const uint32_t pm4Dwords = sizeof kA420Pm4 / 4 - 1, pfpDwords = sizeof kA420Pfp / 4 - 1;
+    const uint32_t payload = 4 + pm4Dwords + pfpDwords;
+    if (payload + 8 >= kRingDwords) {
+        IOLog("NativeAdreno430: the microcode does not fit in the ring\n");
+        return false;
+    }
+    gw(CP_PFP_UCODE_ADDR, 0x400);
+    gw(CP_PFP_UCODE_DATA, 0x6f0009);   // mvc (ME), (ringbuffer): loops until the ME has moved everything
+    gw(CP_ME_CNTL, 0);                 // clear ME_HALT so the ME runs the loader
+    gWptr = 0;
+    emit(pkt3(CP_BOOTSTRAP_UCODE, payload));
+    emit(pfpDwords);
+    emit(0);
+    emit(pm4Dwords);
+    emit(0);
+    for (uint32_t i = 1; i <= pm4Dwords; ++i) emit(kA420Pm4[i]);
+    for (uint32_t i = 1; i <= pfpDwords; ++i) emit(kA420Pfp[i]);
+    emit(pkt3(CP_REG_RMW, 3));
+    emit(0x20000000u + CP_RB_WPTR);    // bit 29: a protected-register write, flagged the way kgsl flags it
+    emit(0xffffffff);
+    emit(2);                           // the CP walks its own WPTR past the unused CP_INTERRUPT below
+    emit(pkt3(CP_INTERRUPT, 1));
+    emit(0);
+    const uint32_t end = gWptr;
+    flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
+    gWptr = end - 2;
+    kick();
+    const bool idle = waitIdle(2000, "ucode bootstrap");
+    gWptr = end;
+    IOLog("NativeAdreno430: ucode bootstrap pm4 %u pfp %u dwords out of the ring: %s\n", pm4Dwords, pfpDwords,
+          idle ? "idle" : "NOT idle");
+    return idle;
+}
 void hwInit()
 {
     gw(VBIF_GATE_OFF_WRREQ_EN, 0x00000001);
@@ -368,7 +457,15 @@ void hwInit()
     gw(UCHE_CACHE_WAYS_VFD, 0x07);
     gw(UCHE_TRAP_BASE_LO, 0xffff0000);
     gw(UCHE_TRAP_BASE_HI, 0xffff0000);
+    // a4xx_start() sets the A430 bootstrap chicken bit (1 << 14) before any microcode is loaded and
+    // _ringbuffer_load_fw() clears it again once the bootstrap has idled; the bit keeps the ME from racing
+    // its own loader.
     gw(CP_DEBUG, (1u << 25) | (1u << 14));
+    // A430 only, as a4xx_start(): SP regfile sleep. The GMEM base is in 16 KiB units; rendering still has to
+    // stay in system memory because nothing powers OCMEM yet.
+    gw(RBBM_SP_REGFILE_SLEEP_CNTL_0, 0x00000441);
+    gw(RBBM_SP_REGFILE_SLEEP_CNTL_1, 0x00000441);
+    gw(RB_GMEM_BASE_ADDR, kGmemBase >> 14);
     gw(RBBM_CLOCK_CTL, 0);    // hardware clock gating off for bring-up
     gw(RBBM_CLOCK_CTL2, 0);
     gw(RBBM_INT_0_MASK, 0);   // polled
@@ -390,8 +487,8 @@ bool bringUp()
         return false;
     }
     checkpoint("first read of the kgsl window");
-    IOLog("NativeAdreno430: hw version 0x%08x status 0x%08x power status 0x%08x me cntl 0x%08x\n",
-          gr(RBBM_HW_VERSION), gr(RBBM_STATUS), gr(RBBM_POWER_STATUS), gr(CP_ME_CNTL));
+    IOLog("NativeAdreno430: hw version 0x%08x status 0x%08x power status 0x%08x me cntl 0x%08x ahb error 0x%08x\n",
+          gr(RBBM_HW_VERSION), gr(RBBM_STATUS), gr(RBBM_POWER_STATUS), gr(CP_ME_CNTL), gr(RBBM_AHB_ERROR_STATUS));
     gw(RBBM_POWER_CNTL_IP, 0x778000);
     bool on = false;
     for (int i = 0; i < 20000 && !on; ++i) {
@@ -403,10 +500,10 @@ bool bringUp()
         return false;
     }
 
-    // Ring + store page: contiguous, below 4 GiB, write-combined (no CPU cache between us and the GPU).
+    // Ring + store page: contiguous, below 4 GiB, ordinary cached memory kept coherent with flushRange().
+    // Boot 21 ran the CP self-test to PASS with this exact descriptor; see the note above flushRange().
     gRingMemory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, kRingBytes + 0x1000,
-        0xfffff000ULL);
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kRingBytes + 0x1000, 0xfffff000ULL);
     if (!gRingMemory) {
         IOLog("NativeAdreno430: no memory for the ring\n");
         return false;
@@ -427,17 +524,29 @@ bool bringUp()
     hwInit();
     gw(CP_RB_CNTL, kRbCntl);
     gw(CP_RB_BASE, gRingPhys);
-    gw(CP_ME_RAM_WADDR, 0);
-    for (uint32_t i = 1; i < sizeof kA420Pm4 / 4; ++i) gw(CP_ME_RAM_DATA, kA420Pm4[i]);
-    gw(CP_PFP_UCODE_ADDR, 0);
-    for (uint32_t i = 1; i < sizeof kA420Pfp / 4; ++i) gw(CP_PFP_UCODE_DATA, kA420Pfp[i]);
-    gw(CP_ME_CNTL, 0);
+    protectInit();
+    if (!bootstrapUcode()) {
+        IOLog("NativeAdreno430: the microcode never bootstrapped; nothing is queued\n");
+        gw(CP_ME_CNTL, 0xd0000000);
+        gw(RBBM_POWER_CNTL_IP, 0);
+        return false;
+    }
+    gw(CP_DEBUG, 1u << 25);   // DEFAULT & ~(1 << 14): the chicken bit only has to cover the bootstrap
 
+    // a3xx_rb_init() is the ME init for a4xx too (adreno_a4xx.c: .rb_init = a3xx_rb_init). Word 14 carries
+    // 0x20000000, "enable protected mode registers for A3XX/A4XX". The ring continues where the bootstrap
+    // stopped, exactly as kgsl's cold start does.
     static const uint32_t meInit[17] = {0x000003f7, 0, 0, 0, 0x00000080, 0x00000100, 0x00000180, 0x00006600, 0x00000150,
-                                        0x0000014e, 0x00000154, 0x00000001, 0, 0, 0, 0, 0};
-    gWptr = 0;
+                                        0x0000014e, 0x00000154, 0x00000001, 0, 0, 0x20000000, 0, 0};
     emit(pkt3(CP_ME_INIT, 17));
     for (uint32_t value : meInit) emit(value);
+    flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
+    kick();
+    const bool meIdle = waitIdle(3000, "ME init");
+    // A register write needs no memory path at all: if this scratch lands, the CP executed our ring and
+    // anything still wrong is in the memory path alone.
+    emit(pkt0(CP_SCRATCH_REG2, 1));
+    emit(0x5a5a1234);
     emit(pkt3(CP_MEM_WRITE, 2));
     emit(gStorePhys + 8);
     emit(0xcafe430a);
@@ -445,16 +554,36 @@ bool bringUp()
     emit(gStorePhys + 12);
     emit(0x12345678);
     checkpoint("CP_ME_INIT and the CP_MEM_WRITE self-test");
+    // Printed before the kick: if the bridge wedges this is the only line that survives, and the physical
+    // addresses are the one thing we cannot recover afterwards.
+    IOLog("NativeAdreno430: ring 0x%08x store 0x%08x, first dwords 0x%08x 0x%08x 0x%08x 0x%08x\n", gRingPhys,
+          gStorePhys, gRing[0], gRing[1], gRing[18], gRing[19]);
+    flushRange(const_cast<uint32_t *>(gRing), kRingBytes + 0x1000);
     kick();
-    bool drained = false;
-    for (int i = 0; i < 2000 && !drained; ++i) {
-        drained = gr(CP_RB_RPTR) == gWptr && gStore[3] == 0x12345678;
-        if (!drained) IOSleep(1);
+    bool drained = false, landed = false;
+    for (int i = 0; i < 2000 && !landed; ++i) {
+        drained = gr(CP_RB_RPTR) == gWptr;
+        if (drained) {
+            flushRange(const_cast<uint32_t *>(gStore), 0x1000);
+            landed = gStore[3] == 0x12345678;
+        }
+        if (!landed) IOSleep(1);
     }
-    const bool pass = drained && gStore[2] == 0xcafe430a;
-    IOLog("NativeAdreno430: microcode pm4 0x%08x pfp 0x%08x, ring at 0x%08x: rptr 0x%x wptr 0x%x self-test "
-          "0x%08x 0x%08x status 0x%08x: %s\n", kA420Pm4[1], kA420Pfp[5], gRingPhys, gr(CP_RB_RPTR), gWptr, gStore[2],
-          gStore[3], gr(RBBM_STATUS), pass ? "PASS, the GPU executes commands" : "FAIL");
+    flushRange(const_cast<uint32_t *>(gStore), 0x1000);
+    const uint32_t scratch = gr(CP_SCRATCH_REG2);
+    const bool pass = drained && scratch == 0x5a5a1234 && gStore[2] == 0xcafe430a && gStore[3] == 0x12345678;
+    IOLog("NativeAdreno430: ring at 0x%08x: rptr 0x%x wptr 0x%x me idle %d scratch 0x%08x self-test 0x%08x 0x%08x, "
+          "status 0x%08x me status 0x%08x protect status 0x%08x: %s\n", gRingPhys, gr(CP_RB_RPTR), gWptr, meIdle,
+          scratch, gStore[2], gStore[3], gr(RBBM_STATUS), gr(CP_ME_STATUS), gr(CP_PROTECT_STATUS),
+          pass ? "PASS, the GPU executes commands" : "FAIL");
+    if (!pass) {
+        // Writes only. Boot 74's read-back of RBBM_POWER_CNTL_IP wedged the AHB bridge: the console stopped
+        // at the hw-version line and never came back, so the failure path must not add any new read.
+        IOLog("NativeAdreno430: CP me cntl 0x%08x power status 0x%08x; halting the CP and collapsing SP/TP\n",
+              gr(CP_ME_CNTL), gr(RBBM_POWER_STATUS));
+        gw(CP_ME_CNTL, 0xd0000000);   // the halt value both boots read at entry
+        gw(RBBM_POWER_CNTL_IP, 0);    // SP/TP back into collapse
+    }
     return pass;
 }
 
