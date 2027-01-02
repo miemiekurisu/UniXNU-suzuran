@@ -77,6 +77,10 @@ public:
     // Allocates the rings, resets the core, selects device mode and arms EP0. From here the
     // host sees a device appear on the bus.
     bool bringUp();
+    // Linux's clock driver keeps the USB30 GDSC and the DWC3 branch clocks on; nothing in XNU
+    // does. bringUp() calls this first so a collapsed domain or a gated branch is repaired
+    // before the state machine runs, and the line says what the registers read.
+    bool usbPower(char *line, size_t capacity);
     // Drains the event ring, returning how many events landed in `out`.
     uint32_t poll(Event *out, uint32_t max);
 
@@ -186,6 +190,7 @@ private:
     Window core_;
     Window phy_;
     Window tcsr_;
+    Window gcc_;
 
     IOBufferMemoryDescriptor *memory_;
     uint8_t *buffer_;

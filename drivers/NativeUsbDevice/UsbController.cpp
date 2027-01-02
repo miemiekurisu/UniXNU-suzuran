@@ -164,6 +164,9 @@ bool Controller::survey()
     if (!tcsr_.open(dwc3::kTcsrBase, 0x1000)) {
         note(kStageWindow, "usb: the tcsr window at fd4ab000 did not map; carrying on without it");
     }
+    if (!gcc_.open(0xfc400000ull, 0x10000)) {
+        note(kStageWindow, "usb: the gcc window at fc400000 did not map; usb power stays unchecked");
+    }
 
     const uint32_t snpsid = core_.read(dwc3::kGsnpsid);
     const uint32_t version = phy_.read(kPhyCoreVersion);
@@ -472,6 +475,61 @@ bool Controller::startCommandTransfer(uint32_t count)
     return true;
 }
 
+// The GCC register set this driver has to keep an eye on, all from clock-gcc-8994.c and
+// msm-gdsc.dtsi (gdsc_usb30 sits at fc401e84, so +0x1e84 in this window).
+namespace {
+constexpr uint32_t kGccUsb30Gdscr = 0x1e84;
+constexpr uint32_t kGccUsb30MasterCbcr = 0x03c8;
+constexpr uint32_t kGccUsb30SleepCbcr = 0x03cc;
+constexpr uint32_t kGccUsb30MockUtmiCbcr = 0x03d0;
+constexpr uint32_t kGccSysNocUsb3AxiCbcr = 0x03fc;
+constexpr uint32_t kGccUsb3PhyAuxCbcr = 0x1408;
+constexpr uint32_t kGccUsb3PhyPipeCbcr = 0x140c;
+constexpr uint32_t kGccUsbPhyCfgAhb2PhyCbcr = 0x1a84;
+constexpr uint32_t kGdscPowerOn = 1u << 31;   // PWR_ON_MASK in gdsc.c
+constexpr uint32_t kGdscSwCollapse = 1u;      // SW_COLLAPSE_MASK in gdsc.c
+}   // namespace
+
+bool Controller::usbPower(char *line, size_t capacity)
+{
+    if (!gcc_.valid()) {
+        snprintf(line, capacity, "usb: no gcc window, usb power unknown");
+        return false;
+    }
+    bool turned = false;
+    const uint32_t gdscr = gcc_.read(kGccUsb30Gdscr);
+    if (!(gdscr & kGdscPowerOn)) {
+        // gdsc.c gdsc_enable: clear SW_COLLAPSE, then poll PWR_ON for up to 100 * 100 us.
+        gcc_.write(kGccUsb30Gdscr, gdscr & ~kGdscSwCollapse);
+        for (uint32_t i = 0; i < 100; i++) {
+            if (gcc_.read(kGccUsb30Gdscr) & kGdscPowerOn) break;
+            IODelay(100);
+        }
+        turned = true;
+    }
+    const uint32_t branches[] = {
+        kGccUsb30MasterCbcr, kGccUsb30SleepCbcr, kGccUsb30MockUtmiCbcr,
+        kGccSysNocUsb3AxiCbcr, kGccUsb3PhyAuxCbcr, kGccUsb3PhyPipeCbcr,
+        kGccUsbPhyCfgAhb2PhyCbcr,
+    };
+    for (uint32_t i = 0; i < sizeof branches / sizeof branches[0]; i++) {
+        const uint32_t value = gcc_.read(branches[i]);
+        if (!(value & 1u)) {   // branch CBCR bit 0 is the enable
+            gcc_.write(branches[i], value | 1u);
+            turned = true;
+        }
+    }
+    snprintf(line, capacity,
+             "usb: usb power gdscr %08x master %08x sleep %08x utmi %08x axi %08x aux %08x "
+             "pipe %08x ahb %08x%s",
+             gcc_.read(kGccUsb30Gdscr), gcc_.read(kGccUsb30MasterCbcr),
+             gcc_.read(kGccUsb30SleepCbcr), gcc_.read(kGccUsb30MockUtmiCbcr),
+             gcc_.read(kGccSysNocUsb3AxiCbcr), gcc_.read(kGccUsb3PhyAuxCbcr),
+             gcc_.read(kGccUsb3PhyPipeCbcr), gcc_.read(kGccUsbPhyCfgAhb2PhyCbcr),
+             turned ? ", turned on" : "");
+    return (gcc_.read(kGccUsb30Gdscr) & kGdscPowerOn) != 0;
+}
+
 bool Controller::bringUp()
 {
     if (up_) return true;
@@ -482,6 +540,8 @@ bool Controller::bringUp()
     if (!allocate()) return false;
 
     char line[192];
+    usbPower(line, sizeof line);
+    note(kStageWindow, line);
     if (reset_) {
         phyPrepare(line, sizeof line);
         note(kStageCore, line);
