@@ -115,6 +115,7 @@ NativeSurface::free()
 	}
 	OSSafeReleaseNULL(kernelMap);
 	OSSafeReleaseNULL(gpuCachedMap);
+	OSSafeReleaseNULL(readMap);
 	if (wrapped && memory != NULL) {
 		memory->complete();
 		wrapped = false;
@@ -154,6 +155,37 @@ NativeSurface::cachedAddress()
 		}
 	}
 	uintptr_t va = (uintptr_t)gpuCachedMap->getVirtualAddress();
+	flush_dcache64((addr64_t)va, allocSize, 0);
+	return va;
+}
+/*
+ * The pixels through a mapping that can be read at cache speed. The window server's screen surface is the
+ * client's own memory (a wrapped descriptor) and kernelAddress() maps it write-combined; reading that a 32-bit
+ * load at a time ran at 174 MB/s (4 MB in 23 ms), which is where the 29 ms a fitted frame went (boot 80, 300
+ * frames). A copyback alias of the same memory makes those loads ordinary cached loads; its lines are cleaned
+ * and invalidated before every read because the producer writes behind the cache (the alias itself is never
+ * written, so nothing through it is ever dirty). One alias per surface, released with it.
+ */
+uintptr_t
+NativeSurface::readAddress()
+{
+	if (gpuKva != NULL) {
+		return cachedAddress();         /* the GPU's pool: the alias above is the only other mapping of it */
+	}
+	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+	if (buffer != NULL) {
+		return (uintptr_t)buffer->getBytesNoCopy();     /* kernel memory, already cached */
+	}
+	IOLockLock(native_surface_lock);
+	if (readMap == NULL && memory != NULL) {
+		readMap = memory->map(kIOMapCopybackCache);
+	}
+	IOMemoryMap *map = readMap;
+	IOLockUnlock(native_surface_lock);
+	if (map == NULL) {
+		return kernelAddress();
+	}
+	uintptr_t va = (uintptr_t)map->getVirtualAddress();
 	flush_dcache64((addr64_t)va, allocSize, 0);
 	return va;
 }

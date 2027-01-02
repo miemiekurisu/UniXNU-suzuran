@@ -32,6 +32,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 
 namespace {
 
@@ -553,10 +555,25 @@ void pollKeys()
     }
 }
 
+/*
+ * The poll is the touch latency floor: a finger that lands just after one poll waits the whole period before the
+ * controller is even asked. At 12 ms that floor alone was a frame of a 60 Hz display, and it sat in front of a
+ * panel copy that took 29 ms (boot 80), so every touch cost two frames before anything moved. 4 ms puts the floor
+ * under a quarter frame; the I2C read of the objects only happens when the attention bit says there is one, so an
+ * idle poll is one byte on the bus.
+ *
+ * The side keys are read over SPMI through the PMIC arbiter, three transactions a poll. At 250 polls a second
+ * that is 750 arbiter transactions competing with the touch controller's own SPMI reads for nothing: a key press
+ * is a human event, 31 polls a second is still faster than a finger. Every eighth poll.
+ *
+ * The counters say whether the loop actually keeps its period: polls a second, and the worst gap between two of
+ * them, which is what a touch waits when the CPU is busy elsewhere.
+ */
 void pollLoop(const F12Layout *layout)
 {
     IOLog("NativeTouch: polling%s side keys (%s)\n", layout ? " touches and" : "",
           native_hid_touch ? "to NativeHID" : "NativeHID not linked: log only");
+    uint64_t polls = 0, worst = 0, last = mach_absolute_time(), began = last;
     for (;;) {
         uint32_t status = 0;
         uint8_t irq = 0;
@@ -566,8 +583,20 @@ void pollLoop(const F12Layout *layout)
         } else if (layout) {
             report(*layout);
         }
-        pollKeys();
-        IOSleep(12);
+        if ((polls & 7) == 0) pollKeys();
+        polls++;
+        uint64_t now = mach_absolute_time();
+        uint64_t gap = now - last;
+        last = now;
+        if (gap > worst) worst = gap;
+        if ((polls % 1500) == 0) {
+            uint64_t span = 0, us = 0;
+            absolutetime_to_nanoseconds(now - began, &span);
+            absolutetime_to_nanoseconds(worst, &us);
+            IOLog("NativeTouch: %llu polls, %llu us each, worst gap %llu us\n", polls, span / 1000 / polls, us / 1000);
+            worst = 0;
+        }
+        IOSleep(4);
     }
 }
 

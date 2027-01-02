@@ -157,6 +157,8 @@ public:
 	IOMemoryMap  *fMdssMap;
 	volatile uint8_t *fMdss;
 	IOMemoryMap  *fMmssMap;       /* MMSS clock controller, for lumiafbmdpclk */
+	uint32_t      fMdpClkWant;    /* CFG_RCGR the boot argument asked for (0: never touch it) */
+	bool          fMdpClkOk;      /* ... and whether it took, tried again on the first frames */
 	volatile uint8_t *fMmss;
 	uint32_t      fPipeOff, fCtlOff, fFlushBits;
 	bool          fFlip;          /* the pipe was found: the GPU's frames are flipped to, not copied */
@@ -189,6 +191,8 @@ public:
 	uint64_t      fScaleCopies, fScaleSpent, fScaleSkipped;
 
 	void probeFlip();
+	void setMdpClock(uint32_t mdpclk);
+	bool applyMdpClock();
 	void flipTo(int which);
 	void pipeGeometry();
 	uint32_t panelBack();
@@ -238,6 +242,8 @@ AppleCLCD::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	fMdpClkWant = 0;
+	fMdpClkOk = true;
 	PE_current_console(&video);
 	fPhys = video.v_baseAddr;
 	fWidth = (uint32_t)video.v_width;
@@ -429,6 +435,10 @@ native_phase_step(uint32_t src, uint32_t dst)
 #define NATIVE_MMSS_BASE        0xfd8c0000
 #define NATIVE_MMSS_SIZE        0x10000
 #define NATIVE_MDP_CMD_RCGR     0x2040   /* clock-mmss-8994.c: MDP_CMD_RCGR, CFG at +4 */
+#define NATIVE_MDSS_MDP_CBCR    0x231c   /* clock-mmss-8994.c: the branch that gates the MDP */
+#define NATIVE_MDP_INTR_EN      0x1010   /* mdp_base is mdss_base + 0x1000, then MDSS_MDP_REG_INTR_EN */
+#define NATIVE_MDP_INTR_STATUS  0x1014
+#define NATIVE_MDP_INTR_CLEAR   0x1018
 
 static inline uint32_t
 native_mdss_read(volatile uint8_t *base, uint32_t off)
@@ -443,6 +453,114 @@ native_mdss_write(volatile uint8_t *base, uint32_t off, uint32_t value)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+/*
+ * lumiafbmdpclk: the loader leaves MDP_CMD_RCGR at GPLL0 / 7 = 85.71 MHz, the lowest OPP in
+ * ftbl_mdp_clk_src[] (clock-mmss-8994.c).  A 1080x1920 pipe that PP autorefresh re-fetches on
+ * every vsync needs about 124 Mpx/s, more than 85.71 MHz can push at one pixel a clock, and with
+ * the QSEED upscale of lumiafb_scale the fetch is heavier still: the pipe falls behind and the
+ * whole screen glitches for a few milliseconds even when nothing is drawing.  171.43 MHz is
+ * GPLL0 / 3.5, the table's LOW corner, with about 38% headroom.  This runs before any of
+ * probeFlip's early returns, because the scale path needs it whether or not flips are possible.
+ * Same sequence as clock-local2.c __set_rate_hid: rewrite div/src of CFG_RCGR, then pulse the
+ * update bit in CMD_RCGR and wait for it to clear.
+ */
+void
+AppleCLCD::setMdpClock(uint32_t mdpclk)
+{
+	uint32_t cfgval;
+	switch (mdpclk) {
+	case 120: cfgval = 0x509; break;        /* GPLL0 / 5 */
+	case 150: cfgval = 0x507; break;        /* GPLL0 / 4 */
+	case 171: cfgval = 0x506; break;        /* GPLL0 / 3.5 */
+	case 200: cfgval = 0x505; break;        /* GPLL0 / 3 */
+	default:  cfgval = mdpclk > 0x100 ? mdpclk : 0; break;
+	}
+	if (cfgval == 0) {
+		IOLog("NativeDisplay: mdpclk: %u is not a rate in ftbl_mdp_clk_src\n", mdpclk);
+		return;
+	}
+	if (fMmss == NULL) {
+		IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
+		    NATIVE_MMSS_SIZE, kIODirectionInOut);
+		fMmssMap = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
+		OSSafeReleaseNULL(mm);
+		if (fMmssMap == NULL) {
+			IOLog("NativeDisplay: mdpclk: the MMSS clock registers did not map\n");
+			return;
+		}
+		fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
+	}
+	const uint32_t branch = native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR);
+	const uint32_t before = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
+	const uint32_t cmdBefore = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, (before & ~0x71fu) + cfgval);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, (cmdBefore & ~1u) + 1u);
+	bool done = false;
+	for (uint32_t i = 0; i < 1000; i++) {
+		if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
+			done = true;
+			break;
+		}
+		IODelay(1);
+	}
+	IOLog("NativeDisplay: mdpclk: branch 0x%08x, cfg 0x%x -> 0x%x, cmd 0x%x, %s\n",
+	    branch, before, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4), cmdBefore,
+	    done ? "updated" : "UPDATE DID NOT STICK");
+}
+/*
+ * The same write again, later, and this time proven. start() runs before anything here knows whether the MMSS
+ * clock controller will take a rate change: boot 72 read back the loader's 0x50d (GPLL0/7, 85.71 MHz) after the
+ * boot argument had written 0x506, and a pipe at 85.71 MHz cannot fetch 1080x1920 at 57 Hz, which is the
+ * whole-screen corruption the panel shows for a few milliseconds while nothing is drawing. Two things that
+ * start() did not do: turn the branch on first (CBCR bit 0, CLK_OFF in bit 1), and keep the source select from
+ * the register instead of trusting the table's copy of it. Called on the first frames, when MDP is demonstrably
+ * fetching, and the verdict is the read-back, not the write.
+ */
+bool
+AppleCLCD::applyMdpClock()
+{
+	if (fMdpClkWant == 0) {
+		fMdpClkOk = true;
+		return true;
+	}
+	if (fMmss == NULL) {
+		IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
+		    NATIVE_MMSS_SIZE, kIODirectionInOut);
+		fMmssMap = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
+		OSSafeReleaseNULL(mm);
+		if (fMmssMap == NULL) {
+			IOLog("NativeDisplay: mdpclk: the MMSS clock registers did not map\n");
+			return false;
+		}
+		fMmss = (volatile uint8_t *)fMmssMap->getVirtualAddress();
+	}
+	const uint32_t branchBefore = native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR);
+	if ((branchBefore & 1u) == 0) {
+		native_mdss_write(fMmss, NATIVE_MDSS_MDP_CBCR, branchBefore | 1u);
+		for (uint32_t i = 0; i < 1000 && (native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR) & 2u) != 0; i++) {
+			IODelay(1);
+		}
+	}
+	const uint32_t cfgBefore = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
+	const uint32_t want = (cfgBefore & ~0x71fu) | (fMdpClkWant & 0x71fu);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR + 4, want);
+	native_mdss_write(fMmss, NATIVE_MDP_CMD_RCGR, native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) | 1u);
+	bool done = false;
+	for (uint32_t i = 0; i < 1000; i++) {
+		if ((native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
+			done = true;
+			break;
+		}
+		IODelay(1);
+	}
+	const uint32_t cfgAfter = native_mdss_read(fMmss, NATIVE_MDP_CMD_RCGR + 4);
+	fMdpClkOk = done && ((cfgAfter & 0x71fu) == (want & 0x71fu));
+	IOLog("NativeDisplay: mdpclk: branch 0x%08x -> 0x%08x, cfg 0x%x -> 0x%x (want 0x%x), %s\n",
+	    branchBefore, native_mdss_read(fMmss, NATIVE_MDSS_MDP_CBCR), cfgBefore, cfgAfter, want,
+	    fMdpClkOk ? "the pipe now runs at the boot argument's rate" :
+	    done ? "the update went through but the divider did not change" : "UPDATE DID NOT STICK");
+	return fMdpClkOk;
+}
 void
 AppleCLCD::probeFlip()
 {
@@ -659,6 +777,8 @@ AppleCLCD::probeFlip()
 		case 200: cfgval = 0x505; break;        /* GPLL0 / 3 */
 		default:  cfgval = mdpclk > 0x100 ? mdpclk : 0; break;
 		}
+		fMdpClkWant = cfgval;
+		fMdpClkOk = false;
 		if (cfgval == 0) {
 			IOLog("NativeDisplay: flip: mdpclk: %u is not a rate in ftbl_mdp_clk_src\n", mdpclk);
 		} else {
@@ -1139,10 +1259,120 @@ AppleCLCD::swap(const uint8_t *rec)
 	}
 }
 
+/*
+ * Every distinct surface layout the window server presents, once: the screen ('BGRA' 750x1334), the wallpaper
+ * and whatever CoreAnimation makes for an app are not the same thing, and a format this driver copies as if it
+ * were 4-byte BGRA when it is not shows up as wrong colours on that surface alone. One line a layout, so the
+ * log answers 'which surfaces does this boot present, and how are they laid out' without a register dump.
+ */
+static uint32_t native_fb_layouts[8];
+static unsigned native_fb_layout_count;
+
+static void
+logSurfaceOnce(NativeSurface *s)
+{
+	if (s == NULL) {
+		return;
+	}
+	uint32_t key = s->pixelFormat ^ (s->width << 20) ^ (s->height << 4) ^ (s->bytesPerRow << 8) ^ s->planeCount;
+	for (unsigned i = 0; i < native_fb_layout_count; i++) {
+		if (native_fb_layouts[i] == key) {
+			return;
+		}
+	}
+	if (native_fb_layout_count < sizeof(native_fb_layouts) / sizeof(native_fb_layouts[0])) {
+		native_fb_layouts[native_fb_layout_count++] = key;
+	}
+	IOLog("NativeDisplay: layout '%c%c%c%c' %ux%u bpr %u bpe %u planes %u offset %u gpu %u\n",
+	    s->pixelFormat >> 24, (s->pixelFormat >> 16) & 0xff, (s->pixelFormat >> 8) & 0xff, s->pixelFormat & 0xff,
+	    s->width, s->height, s->bytesPerRow, s->bytesPerElement, s->planeCount, s->offset, s->gpuPhys ? 1 : 0);
+}
+
+/*
+ * One read of the surface through both mappings, once: the copy's cost is the pixels coming out of the client's
+ * memory, and whether the cached alias NativeSurface::readAddress() makes is really cached is a property of this
+ * pmap, not of the request. 1 MiB from each, in 16-byte steps, says it in microseconds instead of in a boot and
+ * a look at the screen.
+ */
+static void
+benchSurface(NativeSurface *s)
+{
+	size_t bytes = 1u << 20;
+	if (s == NULL || s->allocSize < bytes) {
+		return;
+	}
+	uintptr_t wc = s->kernelAddress();
+	uintptr_t cached = s->readAddress();
+	if (wc == 0 || cached == 0) {
+		IOLog("NativeDisplay: read bench: no mapping (write-combined 0x%lx, cached 0x%lx)\n", wc, cached);
+		return;
+	}
+	uint64_t began = mach_absolute_time();
+	uint32_t sum = 0;
+	for (size_t i = 0; i < bytes; i += 16) {
+		sum += *(volatile const uint32_t *)(wc + i);
+	}
+	uint64_t nsWC = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &nsWC);
+	began = mach_absolute_time();
+	uint32_t sum2 = 0;
+	for (size_t i = 0; i < bytes; i += 16) {
+		sum2 += *(volatile const uint32_t *)(cached + i);
+	}
+	uint64_t nsCached = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &nsCached);
+	IOLog("NativeDisplay: read bench %u KiB: write-combined %llu us (%llu MB/s), cached %llu us (%llu MB/s)%s\n",
+	    (unsigned)(bytes >> 10), nsWC / 1000,
+	    nsWC ? (uint64_t)bytes * 1000 / nsWC : 0, nsCached / 1000,
+	    nsCached ? (uint64_t)bytes * 1000 / nsCached : 0,
+	    (sum ^ sum2) == 0 ? "" : " (the two reads differ: the producer was writing)");
+}
+
 void
 AppleCLCD::present(const uint8_t *rec)
 {
 	uint32_t mask = get32(rec, 0x104);
+
+	/*
+	 * What the pipe the bootloader left us is pointed at, on the first frame presented: the register dump at
+	 * boot goes to a console this log starts after, and whether the flip path is live at all is the first
+	 * thing to know when a frame tears.
+	 */
+	/*
+	 * The clock write start() does may land before the MMSS clock controller will take one (boot 72 left the
+	 * loader's 85.71 MHz in place after the argument had written 171). Now MDP is demonstrably fetching, so the
+	 * same write means something; five frames is enough to tell, and the read-back says which happened.
+	 */
+	if (!fMdpClkOk) {
+		static unsigned clockTries;
+		if (clockTries < 5) {
+			clockTries++;
+			applyMdpClock();
+		}
+	}
+	static bool pipeLogged;
+	if (!pipeLogged) {
+		pipeLogged = true;
+		IOLog("NativeDisplay: present: flip %u cpu-flip %u pipe 0x%05x ctl 0x%04x front %u fit %u scale %u sync %u\n",
+		    fFlip, fCpuFlip, fPipeOff, fCtlOff, fFront, fFit, fScaleMode, fSyncPresent);
+		if (fMdss != NULL && fPipeOff != 0) {
+			uint32_t format = native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_FORMAT);
+			IOLog("NativeDisplay: present: pipe format 0x%08x (fmt %u unpack %u), stride %u, src %ux%u at %u,%u, "
+			    "out %ux%u at %u,%u, addr 0x%08x current 0x%08x\n",
+			    format, format & 0xf, (format >> 13) & 0x3,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_YSTRIDE) & 0xffff,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_SIZE) & 0xffff,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_SIZE) >> 16,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_XY) & 0xffff,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC_XY) >> 16,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_OUT_SIZE) & 0xffff,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_OUT_SIZE) >> 16,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_OUT_XY) & 0xffff,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_OUT_XY) >> 16,
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_SRC0_ADDR),
+			    native_mdss_read(fMdss, fPipeOff + NATIVE_SSPP_CURRENT_SRC0_ADDR));
+		}
+	}
 
 	if (fScaleMode != 0) {
 		/* The pipe was programmed for exactly one layer holding the whole canvas: count them. */
@@ -1184,6 +1414,12 @@ AppleCLCD::present(const uint8_t *rec)
 			continue;
 		}
 		NativeSurface *s = native_surface_copy(id);
+		logSurfaceOnce(s);
+		static bool benched;
+		if (!benched && s != NULL) {
+			benched = true;
+			benchSurface(s);
+		}
 		if (native_fb_swaps_logged < 16) {
 			native_fb_swaps_logged++;
 			IOLog("NativeDisplay: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
@@ -1206,7 +1442,7 @@ AppleCLCD::present(const uint8_t *rec)
 			flipTo(0);      /* a frame the CPU copies goes to the bootloader's panel memory: show that */
 			IOLockUnlock(fFlipLock);
 		}
-		uintptr_t src = s->kernelAddress();
+		uintptr_t src = s->readAddress();
 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
 		/*
 		 * A surface with planes ('b3a8', what CoreAnimation's OpenGL ES renderer draws the screen
@@ -1816,30 +2052,16 @@ native_display_mdp_clock(int32_t cfg)
 	if (fb == NULL) {
 		return -1;
 	}
-	IOMemoryDescriptor *mm = IOMemoryDescriptor::withPhysicalAddress(NATIVE_MMSS_BASE,
-	    NATIVE_MMSS_SIZE, kIODirectionInOut);
-	IOMemoryMap *map = mm != NULL ? mm->map(kIOMapInhibitCache) : NULL;
-	OSSafeReleaseNULL(mm);
-	if (map == NULL) {
-		IOLog("NativeDisplay: mdpclk: the MMSS clock registers did not map\n");
-		return -1;
-	}
-	volatile uint8_t *mmss = (volatile uint8_t *)map->getVirtualAddress();
-	const uint32_t had = native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR + 4);
 	if (cfg >= 0) {
-		native_mdss_write(mmss, NATIVE_MDP_CMD_RCGR + 4, (uint32_t)cfg);
-		native_mdss_write(mmss, NATIVE_MDP_CMD_RCGR,
-		    native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR) | 1u);
-		for (uint32_t i = 0; i < 1000; i++) {
-			if ((native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR) & 1u) == 0) {
-				break;
-			}
-			IODelay(1);
-		}
+		fb->fMdpClkWant = (uint32_t)cfg;
+		fb->fMdpClkOk = false;
+		fb->applyMdpClock();
 	}
-	const uint32_t now = native_mdss_read(mmss, NATIVE_MDP_CMD_RCGR + 4);
-	IOLog("NativeDisplay: mdpclk: cfg 0x%x -> 0x%x (%s)\n", had, now,
-	    cfg >= 0 ? "written, 0x506 is GPLL0/3.5 at 171 MHz" : "read only");
-	map->release();
+	if (fb->fMmss == NULL) {
+		return (int)cfg;
+	}
+	const uint32_t now = native_mdss_read(fb->fMmss, NATIVE_MDP_CMD_RCGR + 4);
+	IOLog("NativeDisplay: mdpclk: cfg now 0x%x, branch 0x%08x, %s\n", now,
+	    native_mdss_read(fb->fMmss, NATIVE_MDSS_MDP_CBCR), fb->fMdpClkOk ? "took" : "did not take");
 	return (int)now;
 }

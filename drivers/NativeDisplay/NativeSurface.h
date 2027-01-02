@@ -65,6 +65,7 @@ public:
 	uint32_t                  gpuPlace;     /* ... and its place there, to give it back with */
 	uint8_t                  *gpuKva;
 	IOMemoryMap              *gpuCachedMap;  /* (unused since gl11: a cached alias of write-combined pages is not cached) */
+	IOMemoryMap              *readMap;       /* a cached alias of the pixels, made for reading them (readAddress) */
 	bool                      gpuPool;      /* gpuPhys is the GPU's pool's (given back when the surface goes) */
 	bool                      gpuPanel;     /* the panel's own memory (NativeDisplay's default surface) */
 	bool                      wrapped;      /* memory is a client's own, wired (WrapClientImage): completed when freed */
@@ -75,6 +76,7 @@ public:
 	/* Kernel address of the pixels (mapped on first use), or 0. */
 	uintptr_t kernelAddress();
 	uintptr_t cachedAddress();      /* GPU memory: a cached mapping of it, its lines invalidated first; else 0 */
+	uintptr_t readAddress();        /* the pixels through a cached mapping (lines invalidated first); kernelAddress() if none */
 };
 
 /* Retained surface for an id, or NULL. */
