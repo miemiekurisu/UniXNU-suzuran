@@ -83,3 +83,19 @@ as v65) adds two retries:
 v67 is the one to boot first: it contains v65's dump and, if the rail answers, recovers the link.
 `tools/phone/boot-collect.py` types `@@ver @@cpu @@mem @@pipe @@pp @@chg @@fb show` as soon as the
 first heartbeat arrives, because 24 s is not enough to type them by hand.
+
+## The console no longer has to survive: NATLOG has the same lines
+
+`NativeSdhci` writes the kernel console ring to the end of the `ios` partition once a second
+(`kConsoleLogBlocks` = 65 536 blocks, header block first, magic `NATLOG01`), and `sdhcirw=1` is
+already in the cmdline. So the lines that matter here - the heartbeats after 244 s and every
+`usb: repower n:` - are on the medium even when the USB link never comes back. Open the ring from
+TWRP after a boot attempt:
+
+    adb shell 'blockdev --getsz /dev/block/mmcblk0p42'      # N
+    adb exec-out "dd if=/dev/block/mmcblk0p42 bs=512 skip=$((N-65537)) count=65537" > natlog.bin
+    python3 scripts/read-natlog.py natlog.bin --all > boot.txt
+
+`tools/phone/pull-natlog.sh` does the same through `adb_root`, which only works where adbd is
+already root (TWRP). This is why a dead link is no longer a dead end: the next boot is read from
+the card, not from the cable.
