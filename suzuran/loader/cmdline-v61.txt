@@ -1,0 +1,1 @@
+-v cpus=8 sheng-smp=1 -no_corpses rd=disk0s42 unsealed_root=1 rootrw=1 sdhcirw=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 keepsyms=1 lumiafb_stayon=1 nativea57=960 lumiafb_hz=30 nativea53=0 nativegpu=0 sdhciddr=0 cs4kcache=1 lumiafb_sync=1 lumiafb_flip=2 lumiafb_latch=20000 nativeusb_reset=0 lumiafb_ppfix=1 lumiafbmdpclk=171 natbatt_chg=1500 natbatt_fcc=1500

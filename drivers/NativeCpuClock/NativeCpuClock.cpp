@@ -45,6 +45,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
+#include <libkern/libkern.h>
 
 extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
@@ -533,6 +534,10 @@ void raiseA57To960(int a57DeciC)
         return;
     }
     const uint32_t before = mux.read(kMuxOffset);
+    if (gA57Fast && ((before >> 1) & 3) == 2) {
+        IOLog("NativeCpuClock: a57 already on pll0 (960 MHz), mux 0x%08x unchanged\n", before);
+        return;
+    }
     // @@cpu a57 1 after @@cpu a57 0: PLL0 is still locked where this function left it, so only the mux moves
     if (((before >> 1) & 3) == 1 && ((before >> 3) & 3) == 0 &&
         (pll.read(kPllMode) & (kModeOutCtrl | kModeResetN)) == (kModeOutCtrl | kModeResetN) &&
@@ -813,6 +818,32 @@ extern "C" int native_cpu_a57(int on)
     gA57Force = 0;
     if (gA57Fast) a57Back(-1);
     return 0;
+}
+
+// @@mem: streaming copy between two 8 MiB kernel buffers, read + write both counted, to tell whether
+// DDR is the limit.  IOMalloc, not IOMallocContiguous: the test only needs virtual contiguity and
+// 16 MiB of contiguous memory is rarely left after boot.
+extern "C" uint64_t native_cpu_membench(void)
+{
+    constexpr size_t kSize = 8u << 20;
+    uint8_t *a = static_cast<uint8_t *>(IOMalloc(kSize));
+    uint8_t *b = static_cast<uint8_t *>(IOMalloc(kSize));
+    if (a == nullptr || b == nullptr) {
+        if (a != nullptr) IOFree(a, kSize);
+        if (b != nullptr) IOFree(b, kSize);
+        return 0;
+    }
+    for (size_t i = 0; i < kSize; i += 4096) a[i] = uint8_t(i);
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    const uint64_t start = counter();
+    for (int i = 0; i < 4; ++i) memcpy(b, a, kSize);
+    const uint64_t end = counter();
+    const uint64_t moved = 4ull * kSize * 2;   // every copy reads 8 MiB and writes 8 MiB
+    IOFree(a, kSize);
+    IOFree(b, kSize);
+    if (end == start || freq == 0) return 0;
+    return moved * freq / (end - start) / (1024 * 1024);
 }
 
 class NativeCpuClock final : public IOService {

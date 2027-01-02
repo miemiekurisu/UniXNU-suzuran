@@ -46,6 +46,7 @@ extern "C" int native_battery_set_input_limit(uint32_t mA) __attribute__((weak))
 extern "C" int native_battery_set_fast_charge(uint32_t mA) __attribute__((weak));
 extern "C" void native_cpu_report(void) __attribute__((weak));
 extern "C" int native_cpu_a57(int on) __attribute__((weak));
+extern "C" uint64_t native_cpu_membench(void) __attribute__((weak));
 
 // video_console.c keeps every character printf produced in this ring, muted by the GUI or not,
 // with a "<sec.ms> " stamp at the start of each line. Forwarding the ring instead of this
@@ -595,7 +596,7 @@ void NativeUsbDevice::handleCommand(char *line)
     commands_++;
 
     if (strcmp(command, "help") == 0) {
-        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | md <phys> <len> | echo <text>\r\n");
+        reply("@@ commands: help | ver | pp | ppw <off> <val> | fb [show|latch <us>|mode <bits>] | pipe | scale <0|1> | mdw <off> <val> | mdpset <0|1> | chg [<mA>|fcc <mA>] | cpu [a57 <0|1>] | mem | md <phys> <len> | echo <text>\r\n");
     } else if (strcmp(command, "ver") == 0) {
         reply("@@ usbcmd 1, " __DATE__ " " __TIME__ ", %u command(s)\r\n", commands_);
     } else if (strcmp(command, "pp") == 0) {
@@ -711,6 +712,13 @@ void NativeUsbDevice::handleCommand(char *line)
             }
         } else {
             reply("@@ cpu: usage: @@cpu [a57 <0|1>]\r\n");
+        }
+    } else if (strcmp(command, "mem") == 0) {
+        if (native_cpu_membench == nullptr) reply("@@ mem: NativeCpuClock is not loaded\r\n");
+        else {
+            const uint64_t mibs = native_cpu_membench();
+            if (mibs != 0) reply("@@ mem: %llu MiB/s (8 MiB copy, read + write)\r\n", mibs);
+            else reply("@@ mem: could not allocate the buffers\r\n");
         }
     } else if (strcmp(command, "md") == 0) {
         uint32_t phys = 0, length = 0;
