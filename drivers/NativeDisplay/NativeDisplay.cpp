@@ -247,6 +247,8 @@ AppleCLCD::start(IOService *provider)
 	}
 	fMdpClkWant = 0;
 	fMdpClkOk = true;
+	fZeroMode = 0;
+	fZeroCopies = 0;
 	PE_current_console(&video);
 	fPhys = video.v_baseAddr;
 	fWidth = (uint32_t)video.v_width;
