@@ -401,8 +401,11 @@ void NativeUsbDevice::run()
     uint32_t spins = 0;
     uint64_t lastLinkCheck = 0;
     uint64_t linkCheckGap = 2000000000ull;
+    uint64_t repowerGap = 15000000000ull;
+    uint64_t lastRepower = 0;
     uint32_t linkDead = 0;
     uint32_t deadBlocks = 0;
+    uint32_t repowerTries = 0;
     uint32_t eventsSeen = 0;
     uint64_t lastBeat = 0;
     uint64_t nextBeatNs = kFastBeatNs;
@@ -432,6 +435,14 @@ void NativeUsbDevice::run()
                          controller_.read(dwc3::kGsnpsid));
                 IOLog("NativeUsb: %s\n", line);
                 queueLine(&queue_, usb::Controller::kStageCore, line);
+            }
+            // One failed bring-up used to be permanent: the loop only narrated the dead core from
+            // then on. Ten seconds apart is slow enough that a rail which is really gone costs
+            // nothing, and it is the difference between a console that stays dead and one that
+            // comes back after the host or the clock tree settles.
+            if (stalled % 10 == 0 && controller_.available() && controller_.read(dwc3::kGctl) != 0xffffffffu) {
+                IOLog("NativeUsb: bring-up retry %u\n", stalled / 10);
+                if (controller_.bringUp()) IOLog("NativeUsb: the retry brought the link up\n");
             }
             continue;
         }
@@ -532,6 +543,44 @@ void NativeUsbDevice::run()
                     queueLine(&queue_, usb::Controller::kStageEnum, line);
                 }
                 linkDead = 0;
+                // The dark window is the DWC3 core, whose clock and power are the USB30 GDSC and
+                // the GCC branch clocks, so usbPower() is the one call that says whether this
+                // side can still reach them. Retrying it slowly turns "the console is gone for
+                // good" into either "the rail came back and the state machine was rebuilt" or
+                // "the gdscr line still reads the same, the rail is not ours to move", and both
+                // of those are worth having in a log that ends at the failure.
+                uint64_t sinceRepower = 0;
+                if (lastRepower != 0) absolutetime_to_nanoseconds(now - lastRepower, &sinceRepower);
+                if (lastRepower == 0 || sinceRepower >= repowerGap) {
+                    lastRepower = now;
+                    char line[192];
+                    const bool powered = controller_.usbPower(line, sizeof line);
+                    if (++repowerTries <= 8) {
+                        IOLog("NativeUsb: repower %u: %s\n", repowerTries, line);
+                        queueLine(&queue_, usb::Controller::kStageWindow, line);
+                    }
+                    if (powered && controller_.read(dwc3::kGctl) != 0xffffffffu) {
+                        IOLog("NativeUsb: the core answers again after a repower, reconnecting\n");
+                        queueLine(&queue_, usb::Controller::kStageEnum,
+                                  "usb: the core answers again after a repower, reconnecting");
+                        controller_.forgetDataEndpoints();
+                        controller_.setDown();
+                        if (controller_.bringUp()) {
+                            snprintf(line, sizeof line, "usb: reconnected after a repower, dsts %08x",
+                                     controller_.read(dwc3::kDsts));
+                            IOLog("NativeUsb: %s\n", line);
+                            queueLine(&queue_, usb::Controller::kStageEnum, line);
+                        } else {
+                            IOLog("NativeUsb: the repower reconnect failed\n");
+                            queueLine(&queue_, usb::Controller::kStageEnum,
+                                      "usb: the repower reconnect failed");
+                        }
+                        deadBlocks = 0;
+                        repowerTries = 0;
+                        lastRepower = 0;
+                        linkCheckGap = 5000000000ull;
+                    }
+                }
             } else if ((dsts & dwc3::kDstsConnectSpdMask) != 0) {
                 linkDead = 0;
                 deadBlocks = 0;
